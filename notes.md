@@ -55,3 +55,17 @@ backward kernel 5106–5136 µs against 4861–4882 µs without it (MOSS self sh
 profiles of each build), +5.8%. SASS not read. As with draining every second tile, fewer drain
 instructions did not mean less time on this kernel.
 
+## fp16 `dq_accum` (dq16; built, not in the build)
+
+`patches/dq16.patch`, after the shipped patches; `FLASH_ATTN_FP16ACC_DQ=16` turns it on. dQ's fp16
+fragment goes to an fp16 `dq_accum` by reduction, with no fp32 drain. Measured 2026-12-01: the MOSS
+main backward kernel 172 and 177 µs faster in two builds, dQ's median error 1.01–1.05x stock FA2's.
+Its range on real MOSS steps, LoRA-gradient ratio and training-step time are not run:
+[`report_dq.md`](report_dq.md), section 2.
+
+## dK and dV by reduction (dqkv16; dropped)
+
+`patches/dropped/dqkv16.patch`, after `dq16.patch`. dK and dV's fp16 fragments reduced into fp16
+scratch each tile and read back by the block. 21% fewer instructions than the shipped kernel and 14%
+slower than it on the MOSS shape, with `lg_throttle` at 8.8% and the L2 at 81% of peak; dK's partial
+sums within 1.7x of fp16's limit on the Anima capture. [`report_dq.md`](report_dq.md), section 3.

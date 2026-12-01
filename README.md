@@ -154,6 +154,35 @@ fp32 over sequence length, attention spread, V scale and a dO outlier row.
 
 [`notes.md`](notes.md) has the ncu profile of the fp16acc backward and what was tried and dropped.
 
+## Working on a patch
+
+A persistent tree whose first commit is the shipped build, so the new patch is its diff:
+
+```bash
+HERE=$PWD; W=/path/to/work; PY=/path/to/.venv/bin/python
+tar -xzf flash_attn-2.8.3.tar.gz -C $W && cd $W/flash_attn-2.8.3     # the sdist build.sh downloads
+for p in sm120 fp16acc hdim64 fwd_fp16acc stable_abi f16in hdim96 hdim256; do
+  patch -p1 -s < $HERE/patches/$p.patch; done
+git init -q . && git add -A && git commit -qm "shipped patches"
+# edit csrc/flash_attn/, then:
+FLASH_ATTN_CUDA_ARCHS=120 FLASH_ATTENTION_FORCE_BUILD=TRUE BUILD_TARGET=cuda MAX_JOBS=6 \
+  FLASH_ATTN_TORCH_TARGET=2.12 FLASH_ATTN_LOCAL_VERSION=sm120.dev $PY setup.py bdist_wheel
+unzip -q dist/*.whl -d ../unpacked        # first on sys.path in the bench; the venv keeps its wheel
+git diff > $HERE/patches/<name>.patch
+```
+
+- A change to a kernel header rebuilds every translation unit: 9 to 14 minutes at `MAX_JOBS=6`.
+- A new path goes behind an environment variable read on each call, as one more traits instantiation
+  (`FLASH_ATTN_FP16ACC_DQ` in `dq16.patch`). The shipped path and the new one then run in one process
+  on one build, with the arms alternated.
+- To see what an intrinsic compiles to, build a ten-line `.cu` with `nvcc -arch=sm_120 -c` and read
+  `cuobjdump -sass` on the object; on the whole extension it takes minutes. CUDA 13.2's
+  `atomicAdd(__half2 *)` is `ATOM` and a CAS spin on sm_120, and a PTX `red.global.add.noftz.f16x2` is
+  the `REDG` an fp32 `atomicAdd` gets.
+
+Patches outside `build.sh`: `dq16.patch` (an fp16 `dq_accum`; measured, gates open:
+[`report_dq.md`](report_dq.md)) and `patches/dropped/`.
+
 ## Licence
 
 FlashAttention is BSD-3-Clause, copyright its contributors; see `LICENSE` and `AUTHORS`.

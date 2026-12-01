@@ -1,0 +1,296 @@
+diff --git a/csrc/flash_attn/flash_api.cpp b/csrc/flash_attn/flash_api.cpp
+index cd6e6eb..3aeb0cd 100644
+--- a/csrc/flash_attn/flash_api.cpp
++++ b/csrc/flash_attn/flash_api.cpp
+@@ -1041,6 +1041,9 @@ mha_bwd(const Tensor &dout,  // batch_size x seqlen_q x num_heads, x multiple_of
+     params.dq_accum_split_stride = !deterministic ? 0 : dq_accum.stride(0);
+     params.do_scale_ptr = fp16acc ? static_cast<const float *>(do_scale.data_ptr()) : nullptr;
+     params.fp16acc_s = fp16acc && fp16acc_fwd_mode(seqlen_k) == 2;
++    // FLASH_ATTN_FP16ACC_DQ=16: dq_accum is read as fp16 (the first half of the fp32 buffer)
++    const char *dq_env = std::getenv("FLASH_ATTN_FP16ACC_DQ");
++    params.fp16acc_dq16 = fp16acc && !params.fp16acc_s && dq_env && dq_env[0] == '1' && dq_env[1] == '6';
+     params.do_in_ptr = fp16acc ? dout_bf16.data_ptr() : nullptr;
+ 
+     auto launch = fp16acc ? &run_mha_bwd_fp16acc : &run_mha_bwd;
+diff --git a/csrc/flash_attn/src/flash.h b/csrc/flash_attn/src/flash.h
+index 7905bbd..b96dcea 100644
+--- a/csrc/flash_attn/src/flash.h
++++ b/csrc/flash_attn/src/flash.h
+@@ -168,6 +168,8 @@ struct Flash_bwd_params : public Flash_fwd_params {
+     // fp16acc: dO was divided by this, one value per (batch, head)
+     const float *__restrict__ do_scale_ptr;
+     bool fp16acc_s;
++    // fp16acc: dq_accum holds fp16 and takes the dQ fragment by red.add.f16x2
++    bool fp16acc_dq16;
+ 
+     // To accumulate dQ
+     void *__restrict__ dq_accum_ptr;
+diff --git a/csrc/flash_attn/src/flash_bwd_hdim128_fp16acc_sm80.cu b/csrc/flash_attn/src/flash_bwd_hdim128_fp16acc_sm80.cu
+index 34f8a7b..fd67b3a 100644
+--- a/csrc/flash_attn/src/flash_bwd_hdim128_fp16acc_sm80.cu
++++ b/csrc/flash_attn/src/flash_bwd_hdim128_fp16acc_sm80.cu
+@@ -59,6 +59,8 @@ void run_mha_bwd_fp16acc(Flash_bwd_params &params, cudaStream_t stream) {
+     } else {
+         if (params.fp16acc_s) {
+             run_flash_bwd_fp16acc<Flash_bwd_fp16acc_kernel_traits<128, 64, 64, 8, 4, 2, 2, true, false, true>>(params, stream);
++        } else if (params.fp16acc_dq16) {
++            run_flash_bwd_fp16acc<Flash_bwd_fp16acc_kernel_traits<128, 64, 64, 8, 4, 2, 2, true, false, false, true>>(params, stream);
+         } else {
+             run_flash_bwd_fp16acc<Flash_bwd_fp16acc_kernel_traits<128, 64, 64, 8, 4, 2, 2, true, false>>(params, stream);
+         }
+diff --git a/csrc/flash_attn/src/flash_bwd_kernel.h b/csrc/flash_attn/src/flash_bwd_kernel.h
+index 256d500..fb09a2d 100644
+--- a/csrc/flash_attn/src/flash_bwd_kernel.h
++++ b/csrc/flash_attn/src/flash_bwd_kernel.h
+@@ -97,6 +97,8 @@ inline __device__ void compute_dq_dk_dv_1colblock(const Params &params, const in
+     constexpr int AtomLayoutMS = Kernel_traits::AtomLayoutMSdP;
+     constexpr bool Double_buffer = !Kernel_traits::No_double_buffer;
+     constexpr bool Fp16Acc = Kernel_traits::Fp16Acc;
++    constexpr bool Fp16dQ = Kernel_traits::Fp16dQ;
++    using ElementdQaccum = std::conditional_t<Fp16dQ, cutlass::half_t, ElementAccum>;
+     using ElementOut = std::conditional_t<Fp16Acc, cutlass::bfloat16_t, Element>;
+     // P is stored times this so P * dO stays above fp16's subnormal range in a near-uniform
+     // attention (block 0). P <= 1 and |dO| <= 1 keep 64 queries under 16384.
+@@ -148,7 +150,7 @@ inline __device__ void compute_dq_dk_dv_1colblock(const Params &params, const in
+     Tensor gdQ = make_tensor(make_gmem_ptr(reinterpret_cast<Element *>(params.dq_ptr) + row_offset_dq),
+                              Shape<Int<kBlockM>, Int<kHeadDim>>{},
+                              make_stride(params.dq_row_stride, _1{}));
+-    Tensor gdQaccum = make_tensor(make_gmem_ptr(reinterpret_cast<ElementAccum *>(params.dq_accum_ptr) + row_offset_dq_accum),
++    Tensor gdQaccum = make_tensor(make_gmem_ptr(reinterpret_cast<ElementdQaccum *>(params.dq_accum_ptr) + row_offset_dq_accum),
+                                   Shape<Int<kBlockM>, Int<kHeadDim>>{},
+                                   make_stride(params.h * params.d_rounded, _1{}));
+     Tensor gLSE = make_tensor(make_gmem_ptr(reinterpret_cast<ElementAccum *>(params.softmax_lse_ptr) + row_offset_lse),
+@@ -193,7 +195,11 @@ inline __device__ void compute_dq_dk_dv_1colblock(const Params &params, const in
+     using GmemLayoutAtomdQaccum = std::conditional_t<
+         !Seq_parallel,
+         typename Kernel_traits::GmemTiledCopydQaccum,
+-        typename Kernel_traits::GmemTiledCopydQaccumAtomicAdd
++        std::conditional_t<
++            Fp16dQ,
++            typename Kernel_traits::GmemTiledCopydQaccumAtomicAdd16,
++            typename Kernel_traits::GmemTiledCopydQaccumAtomicAdd
++        >
+     >;
+     GmemLayoutAtomdQaccum gmem_tiled_copy_dQaccum;
+     auto gmem_thr_copy_dQaccum = gmem_tiled_copy_dQaccum.get_thread_slice(tidx);
+@@ -627,7 +633,9 @@ inline __device__ void compute_dq_dk_dv_1colblock(const Params &params, const in
+ 
+         Tensor acc_dq = partition_fragment_C(tiled_mma_dq, Shape<Int<kBlockM>, Int<kHeadDim>>{});  // MMA, MMA_N, MMA_K
+         tdQgdQaccum.data() = tdQgdQaccum.data() + (-int(kBlockM * params.h * params.d_rounded));
+-        if (Is_first || Seq_parallel) {
++        if constexpr (Fp16dQ) {
++            // dQ goes from its fp16 fragment to gdQaccum
++        } else if (Is_first || Seq_parallel) {
+             clear(acc_dq);
+         } else {
+             // Reshape acc_dq from (4, 1, 2) to (4, 2, 1) to write to gdQaccum
+@@ -695,7 +703,18 @@ inline __device__ void compute_dq_dk_dv_1colblock(const Params &params, const in
+             clear(acc_dq16);
+             FLASH_NAMESPACE::gemm(acc_dq16, tdQrdS, tdQrKt, tdQsdS, tdQsKt, tiled_mma_dq_acc,
+                         smem_tiled_copy_dS, smem_tiled_copy_Kt, smem_thr_copy_dS, smem_thr_copy_Kt);
+-            FLASH_NAMESPACE::add_fp16_accum(acc_dq, acc_dq16);
++            if constexpr (Fp16dQ) {
++                static_assert(Seq_parallel);
++                CUTE_STATIC_ASSERT_V(size(acc_dq16) == size(tdQgdQaccum));
++                // One MMA register holds two fp16 of one row, which are neighbours in gdQaccum too
++                Tensor acc_dq16_u32 = recast<uint32_t>(acc_dq16);
++                #pragma unroll
++                for (int i = 0; i < size(acc_dq16_u32); ++i) {
++                    FLASH_NAMESPACE::red_add_f16x2(&tdQgdQaccum(2 * i), acc_dq16_u32(i));
++                }
++            } else {
++                FLASH_NAMESPACE::add_fp16_accum(acc_dq, acc_dq16);
++            }
+         } else {
+             FLASH_NAMESPACE::gemm(acc_dq, tdQrdS, tdQrKt, tdQsdS, tdQsKt, tiled_mma_dq,
+                         smem_tiled_copy_dS, smem_tiled_copy_Kt, smem_thr_copy_dS, smem_thr_copy_Kt);
+@@ -709,7 +728,9 @@ inline __device__ void compute_dq_dk_dv_1colblock(const Params &params, const in
+             gdPsum.data() = gdPsum.data() + (-int(kBlockM));
+         }
+ 
+-        if (!Is_last) {
++        if constexpr (Fp16dQ) {
++            // written above
++        } else if (!Is_last) {
+             // Reshape acc_dq from (4, 1, 2) to (4, 2, 1) to write to gdQaccum
+             Tensor acc_dq_reshaped = make_tensor(acc_dq.data(),
+                                                  make_layout(get<0>(acc_dq.layout()),
+diff --git a/csrc/flash_attn/src/flash_bwd_preprocess_kernel.h b/csrc/flash_attn/src/flash_bwd_preprocess_kernel.h
+index 0827a04..98b2989 100644
+--- a/csrc/flash_attn/src/flash_bwd_preprocess_kernel.h
++++ b/csrc/flash_attn/src/flash_bwd_preprocess_kernel.h
+@@ -128,9 +128,11 @@ inline __device__ void compute_dot_do_o(const Params &params) {
+     Tensor gO = make_tensor(make_gmem_ptr(reinterpret_cast<Element *>(params.o_ptr) + row_offset_o),
+                             Shape<Int<kBlockM>, Int<kHeadDim>>{},
+                             make_stride(params.o_row_stride, _1{}));
+-    Tensor gdQaccum = make_tensor(make_gmem_ptr(reinterpret_cast<ElementAccum *>(params.dq_accum_ptr) + row_offset_dq_accum),
+-                                  Shape<Int<kBlockM>, Int<kHeadDim>>{},
+-                                  make_stride(params.h * params.d_rounded, _1{}));
++    // An fp16 dq_accum is cleared as fp32 pairs: half the floats a row, at half the offsets
++    constexpr int kdQaccumDiv = Kernel_traits::Fp16dQ ? 2 : 1;
++    Tensor gdQaccum = make_tensor(make_gmem_ptr(reinterpret_cast<ElementAccum *>(params.dq_accum_ptr) + row_offset_dq_accum / kdQaccumDiv),
++                                  Shape<Int<kBlockM>, Int<kHeadDim / kdQaccumDiv>>{},
++                                  make_stride(params.h * params.d_rounded / kdQaccumDiv, _1{}));
+     Tensor dP_sum = make_tensor(make_gmem_ptr(reinterpret_cast<ElementAccum *>(params.dsoftmax_sum) + row_offset_dpsum),
+                                 Shape<Int<kBlockM>>{}, Stride<_1>{});
+ 
+@@ -288,12 +290,26 @@ inline __device__ void convert_dQ(const Params &params, const int nsplits) {
+ 
+     Tensor tdQrdQaccum = make_fragment_like(tdQgdQaccum);
+     clear(acc_dq);
++    if constexpr (Kernel_traits::Fp16dQ) {
++        Tensor gdQaccum16 = make_tensor(make_gmem_ptr(reinterpret_cast<cutlass::half_t *>(params.dq_accum_ptr) + row_offset_dq_accum),
++                                        Shape<Int<kBlockM>, Int<kHeadDim>>{},
++                                        make_stride(params.h * params.d_rounded, _1{}));
++        typename Kernel_traits::GmemTiledCopydQaccumAtomicAdd16 gmem_tiled_copy_dQaccum16;
++        auto gmem_thr_copy_dQaccum16 = gmem_tiled_copy_dQaccum16.get_thread_slice(tidx);
++        Tensor tdQgdQaccum16 = gmem_thr_copy_dQaccum16.partition_S(gdQaccum16);
++        CUTE_STATIC_ASSERT_V(size(acc_dq) == size(tdQgdQaccum16));
++        Tensor tdQrdQaccum16 = make_fragment_like(tdQgdQaccum16);
++        cute::copy(gmem_tiled_copy_dQaccum16, tdQgdQaccum16, tdQrdQaccum16);
++        #pragma unroll
++        for (int i = 0; i < size(acc_dq); ++i) { acc_dq(i) = static_cast<float>(tdQrdQaccum16(i)); }
++    } else {
+     for (int s = 0; s < nsplits; ++s) {
+         cute::copy(gmem_tiled_copy_dQaccum, tdQgdQaccum, tdQrdQaccum);
+         #pragma unroll
+         for (int i = 0; i < size(acc_dq); ++i) { acc_dq(i) += tdQrdQaccum(i); }
+         tdQgdQaccum.data() = tdQgdQaccum.data() + params.dq_accum_split_stride;
+     }
++    }
+     #pragma unroll
+     for (int i = 0; i < size(acc_dq); ++i) { acc_dq(i) *= params.scale_softmax_rp_dropout; }
+     if constexpr (Kernel_traits::Fp16Acc) {
+diff --git a/csrc/flash_attn/src/kernel_traits.h b/csrc/flash_attn/src/kernel_traits.h
+index 572f6ea..c92dc86 100644
+--- a/csrc/flash_attn/src/kernel_traits.h
++++ b/csrc/flash_attn/src/kernel_traits.h
+@@ -213,6 +213,7 @@ struct Flash_bwd_kernel_traits : public Base {
+ 
+     static constexpr bool Fp16Acc = false;
+     static constexpr bool Fp16AccS = false;
++    static constexpr bool Fp16dQ = false;
+     using TiledMmaSdPAcc = TiledMmaSdP;
+     using TiledMmadKVAcc = TiledMmadKV;
+     using TiledMmadQAcc = TiledMmadQ;
+@@ -349,6 +350,13 @@ struct Flash_bwd_kernel_traits : public Base {
+                                Stride<_32, _1>>{},
+                         Layout<Shape < _1, _1>>{}));  // Val layout, 1 val per store
+ 
++    // fp16 dq_accum: the same thread layout, two adjacent fp16 per reduction
++    using GmemTiledCopydQaccumAtomicAdd16 = decltype(
++        make_tiled_copy(Copy_Atom<AutoVectorizingCopyWithAssumedAlignment<32>, cutlass::half_t>{},
++                        Layout<Shape <_8, _32>,  // Thread layout, 8 threads per row
++                               Stride<_32, _1>>{},
++                        Layout<Shape < _1, _2>>{}));  // Val layout, 2 vals per store
++
+ };
+ 
+ ////////////////////////////////////////////////////////////////////////////////////////////////////
+@@ -357,13 +365,15 @@ struct Flash_bwd_kernel_traits : public Base {
+ // accumulation: fp16 accumulation of QK^T alone puts dK and dV at about 2x the error.
+ template<int kHeadDim_, int kBlockM_, int kBlockN_, int kNWarps_,
+          int AtomLayoutMSdP_, int AtomLayoutNdKV, int AtomLayoutMdQ,
+-         bool Is_V_in_regs_, bool No_double_buffer_, bool Fp16AccS_ = false>
++         bool Is_V_in_regs_, bool No_double_buffer_, bool Fp16AccS_ = false, bool Fp16dQ_ = false>
+ struct Flash_bwd_fp16acc_kernel_traits
+     : public Flash_bwd_kernel_traits<kHeadDim_, kBlockM_, kBlockN_, kNWarps_, AtomLayoutMSdP_,
+                                      AtomLayoutNdKV, AtomLayoutMdQ, Is_V_in_regs_,
+                                      No_double_buffer_, cutlass::half_t> {
+     static constexpr bool Fp16Acc = true;
+     static constexpr bool Fp16AccS = Fp16AccS_;
++    // dQ's fp16 fragment goes to an fp16 dq_accum by reduction, with no fp32 fragment between
++    static constexpr bool Fp16dQ = Fp16dQ_;
+     using MmaAcc = MMA_Atom<SM80_16x8x16_F16F16F16F16_TN>;
+     using TiledMmaSdPAcc = TiledMMA<
+         MmaAcc,
+diff --git a/csrc/flash_attn/src/utils.h b/csrc/flash_attn/src/utils.h
+index e218dac..0958be3 100644
+--- a/csrc/flash_attn/src/utils.h
++++ b/csrc/flash_attn/src/utils.h
+@@ -247,6 +247,12 @@ __forceinline__ __device__ auto convert_type_bits(Tensor<Engine, Layout> const &
+     return make_tensor(make_rmem_ptr<Bits_type>(&frag), tensor.layout());
+ }
+ 
++// dst[0], dst[1] += the two fp16 packed in val, as one reduction (REDG.E.ADD.F16x2). dst is
++// 4-byte aligned. CUDA's atomicAdd(__half2 *) compiles to ATOM and a CAS spin instead.
++__forceinline__ __device__ void red_add_f16x2(cutlass::half_t *dst, const uint32_t val) {
++    asm volatile ("{ red.global.add.noftz.f16x2 [%0],%1; }\n" :: "l"(dst), "r"(val) : "memory");
++}
++
+ // acc += a16; both are fragments of the same layout
+ template <typename Engine0, typename Engine1, typename Layout>
+ __forceinline__ __device__ void add_fp16_accum(Tensor<Engine0, Layout> &acc, Tensor<Engine1, Layout> const &a16) {
+diff --git a/flash_attn.egg-info/PKG-INFO b/flash_attn.egg-info/PKG-INFO
+index 1378b2a..62e6943 100644
+--- a/flash_attn.egg-info/PKG-INFO
++++ b/flash_attn.egg-info/PKG-INFO
+@@ -1,6 +1,6 @@
+-Metadata-Version: 2.2
++Metadata-Version: 2.4
+ Name: flash_attn
+-Version: 2.8.3
++Version: 2.8.3+sm120.dq16.dev
+ Summary: Flash Attention: Fast and Memory-Efficient Exact Attention
+ Home-page: https://github.com/Dao-AILab/flash-attention
+ Author: Tri Dao
+@@ -8,7 +8,7 @@ Author-email: tri@tridao.me
+ Classifier: Programming Language :: Python :: 3
+ Classifier: License :: OSI Approved :: BSD License
+ Classifier: Operating System :: Unix
+-Requires-Python: >=3.9
++Requires-Python: >=3.10
+ Description-Content-Type: text/markdown
+ License-File: LICENSE
+ License-File: AUTHORS
+@@ -20,6 +20,7 @@ Dynamic: classifier
+ Dynamic: description
+ Dynamic: description-content-type
+ Dynamic: home-page
++Dynamic: license-file
+ Dynamic: requires-dist
+ Dynamic: requires-python
+ Dynamic: summary
+diff --git a/flash_attn.egg-info/SOURCES.txt b/flash_attn.egg-info/SOURCES.txt
+index 1bc80da..3cffbb0 100644
+--- a/flash_attn.egg-info/SOURCES.txt
++++ b/flash_attn.egg-info/SOURCES.txt
+@@ -2,6 +2,7 @@ AUTHORS
+ LICENSE
+ MANIFEST.in
+ README.md
++setup.cfg
+ setup.py
+ csrc/composable_kernel/client_example/01_gemm/gemm.cpp
+ csrc/composable_kernel/client_example/02_gemm_add_add_fastgelu/gemm_add_add_fastgelu.cpp
+@@ -6335,12 +6336,14 @@ csrc/cutlass/tools/util/scripts/split_test_cmake.py
+ csrc/flash_attn/flash_api.cpp
+ csrc/flash_attn/src/alibi.h
+ csrc/flash_attn/src/block_info.h
++csrc/flash_attn/src/cuda_check.h
+ csrc/flash_attn/src/dropout.h
+ csrc/flash_attn/src/flash.h
+ csrc/flash_attn/src/flash_bwd_hdim128_bf16_causal_sm80.cu
+ csrc/flash_attn/src/flash_bwd_hdim128_bf16_sm80.cu
+ csrc/flash_attn/src/flash_bwd_hdim128_fp16_causal_sm80.cu
+ csrc/flash_attn/src/flash_bwd_hdim128_fp16_sm80.cu
++csrc/flash_attn/src/flash_bwd_hdim128_fp16acc_sm80.cu
+ csrc/flash_attn/src/flash_bwd_hdim192_bf16_causal_sm80.cu
+ csrc/flash_attn/src/flash_bwd_hdim192_bf16_sm80.cu
+ csrc/flash_attn/src/flash_bwd_hdim192_fp16_causal_sm80.cu
+@@ -6368,6 +6371,7 @@ csrc/flash_attn/src/flash_fwd_hdim128_bf16_causal_sm80.cu
+ csrc/flash_attn/src/flash_fwd_hdim128_bf16_sm80.cu
+ csrc/flash_attn/src/flash_fwd_hdim128_fp16_causal_sm80.cu
+ csrc/flash_attn/src/flash_fwd_hdim128_fp16_sm80.cu
++csrc/flash_attn/src/flash_fwd_hdim128_fp16acc_sm80.cu
+ csrc/flash_attn/src/flash_fwd_hdim192_bf16_causal_sm80.cu
+ csrc/flash_attn/src/flash_fwd_hdim192_bf16_sm80.cu
+ csrc/flash_attn/src/flash_fwd_hdim192_fp16_causal_sm80.cu
+diff --git a/flash_attn.egg-info/top_level.txt b/flash_attn.egg-info/top_level.txt
+index 7f5b146..f96246c 100644
+--- a/flash_attn.egg-info/top_level.txt
++++ b/flash_attn.egg-info/top_level.txt
+@@ -1,2 +1,3 @@
+ flash_attn
++flash_attn_2_cuda
+ hopper

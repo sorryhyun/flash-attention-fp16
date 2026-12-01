@@ -1,0 +1,194 @@
+diff --git a/csrc/flash_attn/flash_api.cpp b/csrc/flash_attn/flash_api.cpp
+index 3aeb0cd..0868938 100644
+--- a/csrc/flash_attn/flash_api.cpp
++++ b/csrc/flash_attn/flash_api.cpp
+@@ -1044,6 +1044,17 @@ mha_bwd(const Tensor &dout,  // batch_size x seqlen_q x num_heads, x multiple_of
+     // FLASH_ATTN_FP16ACC_DQ=16: dq_accum is read as fp16 (the first half of the fp32 buffer)
+     const char *dq_env = std::getenv("FLASH_ATTN_FP16ACC_DQ");
+     params.fp16acc_dq16 = fp16acc && !params.fp16acc_s && dq_env && dq_env[0] == '1' && dq_env[1] == '6';
++    // FLASH_ATTN_FP16ACC_DKV=16 (with DQ=16): fp16 scratch for dK and dV, [2, b, h, seqlen_k_rounded, d].
++    // Each block of the backward kernel clears and reads back its own keys' rows.
++    const char *dkv_env = std::getenv("FLASH_ATTN_FP16ACC_DKV");
++    params.fp16acc_dkv16 = params.fp16acc_dq16 && dkv_env && dkv_env[0] == '1' && dkv_env[1] == '6';
++    Tensor dkv_accum;
++    if (params.fp16acc_dkv16) {
++        dkv_accum = torch::stable::new_empty(opts, {2, batch_size, num_heads, seqlen_k_rounded, head_size_rounded}, ScalarType::Half);
++        params.dk_accum_ptr = dkv_accum.data_ptr();
++        params.dv_accum_ptr = static_cast<char *>(dkv_accum.data_ptr())
++            + 2ll * batch_size * num_heads * seqlen_k_rounded * head_size_rounded;
++    }
+     params.do_in_ptr = fp16acc ? dout_bf16.data_ptr() : nullptr;
+ 
+     auto launch = fp16acc ? &run_mha_bwd_fp16acc : &run_mha_bwd;
+diff --git a/csrc/flash_attn/src/flash.h b/csrc/flash_attn/src/flash.h
+index b96dcea..f9ed2a7 100644
+--- a/csrc/flash_attn/src/flash.h
++++ b/csrc/flash_attn/src/flash.h
+@@ -170,6 +170,8 @@ struct Flash_bwd_params : public Flash_fwd_params {
+     bool fp16acc_s;
+     // fp16acc: dq_accum holds fp16 and takes the dQ fragment by red.add.f16x2
+     bool fp16acc_dq16;
++    // fp16acc: dK and dV accumulate in fp16 scratch (dk_accum_ptr, dv_accum_ptr) by reduction too
++    bool fp16acc_dkv16;
+ 
+     // To accumulate dQ
+     void *__restrict__ dq_accum_ptr;
+diff --git a/csrc/flash_attn/src/flash_bwd_hdim128_fp16acc_sm80.cu b/csrc/flash_attn/src/flash_bwd_hdim128_fp16acc_sm80.cu
+index fd67b3a..4495950 100644
+--- a/csrc/flash_attn/src/flash_bwd_hdim128_fp16acc_sm80.cu
++++ b/csrc/flash_attn/src/flash_bwd_hdim128_fp16acc_sm80.cu
+@@ -59,6 +59,8 @@ void run_mha_bwd_fp16acc(Flash_bwd_params &params, cudaStream_t stream) {
+     } else {
+         if (params.fp16acc_s) {
+             run_flash_bwd_fp16acc<Flash_bwd_fp16acc_kernel_traits<128, 64, 64, 8, 4, 2, 2, true, false, true>>(params, stream);
++        } else if (params.fp16acc_dkv16) {
++            run_flash_bwd_fp16acc<Flash_bwd_fp16acc_kernel_traits<128, 64, 64, 8, 4, 2, 2, true, false, false, true, true>>(params, stream);
+         } else if (params.fp16acc_dq16) {
+             run_flash_bwd_fp16acc<Flash_bwd_fp16acc_kernel_traits<128, 64, 64, 8, 4, 2, 2, true, false, false, true>>(params, stream);
+         } else {
+diff --git a/csrc/flash_attn/src/flash_bwd_kernel.h b/csrc/flash_attn/src/flash_bwd_kernel.h
+index fb09a2d..5652d5c 100644
+--- a/csrc/flash_attn/src/flash_bwd_kernel.h
++++ b/csrc/flash_attn/src/flash_bwd_kernel.h
+@@ -98,6 +98,7 @@ inline __device__ void compute_dq_dk_dv_1colblock(const Params &params, const in
+     constexpr bool Double_buffer = !Kernel_traits::No_double_buffer;
+     constexpr bool Fp16Acc = Kernel_traits::Fp16Acc;
+     constexpr bool Fp16dQ = Kernel_traits::Fp16dQ;
++    constexpr bool Fp16dKV = Kernel_traits::Fp16dKV;
+     using ElementdQaccum = std::conditional_t<Fp16dQ, cutlass::half_t, ElementAccum>;
+     using ElementOut = std::conditional_t<Fp16Acc, cutlass::bfloat16_t, Element>;
+     // P is stored times this so P * dO stays above fp16's subnormal range in a near-uniform
+@@ -216,6 +217,19 @@ inline __device__ void compute_dq_dk_dv_1colblock(const Params &params, const in
+     Tensor tdQsdQ = gmem_thr_copy_dQ.partition_S(sdQ);    // ((Atom,AtomNum),ATOM_M,ATOM_N)
+     Tensor tdQgdQ = gmem_thr_copy_dQ.partition_D(gdQ);
+     Tensor tdQgdQaccum = gmem_thr_copy_dQaccum.partition_D(gdQaccum);
++    // Fp16dKV: this block's rows of the fp16 dK and dV scratch, [b, h, seqlen_k_rounded, d]. One
++    // thread owns each pair, so the clear, the reductions and the read back are ordered.
++    typename Kernel_traits::GmemTiledCopydQaccumAtomicAdd16 gmem_tiled_copy_dKVaccum;
++    auto gmem_thr_copy_dKVaccum = gmem_tiled_copy_dKVaccum.get_thread_slice(tidx);
++    const index_t row_offset_dkv_accum = ((index_t(bidb) * params.h + bidh) * params.seqlen_k_rounded + n_block * kBlockN) * params.d_rounded;
++    Tensor gdKaccum = make_tensor(make_gmem_ptr(reinterpret_cast<cutlass::half_t *>(params.dk_accum_ptr) + row_offset_dkv_accum),
++                                  Shape<Int<kBlockN>, Int<kHeadDim>>{},
++                                  make_stride(params.d_rounded, _1{}));
++    Tensor gdVaccum = make_tensor(make_gmem_ptr(reinterpret_cast<cutlass::half_t *>(params.dv_accum_ptr) + row_offset_dkv_accum),
++                                  Shape<Int<kBlockN>, Int<kHeadDim>>{},
++                                  make_stride(params.d_rounded, _1{}));
++    Tensor tdKgdKaccum = gmem_thr_copy_dKVaccum.partition_D(gdKaccum);
++    Tensor tdVgdVaccum = gmem_thr_copy_dKVaccum.partition_D(gdVaccum);
+     // if (cute::thread0()) { print(tdQgdQaccum.layout()); printf("\n"); }
+     // __syncthreads();
+     // if (blockIdx.x == 0 && blockIdx.y == 0 && blockIdx.z == 0 && tidx < 64) {
+@@ -461,8 +475,15 @@ inline __device__ void compute_dq_dk_dv_1colblock(const Params &params, const in
+     FLASH_NAMESPACE::Dropout dropout(params.rng_state[0], params.rng_state[1], params.p_dropout_in_uint8_t,
+                            bidb, bidh, tidx, params.h);
+ 
+-    clear(acc_dv);
+-    clear(acc_dk);
++    if constexpr (Fp16dKV) {
++        Tensor zero16 = make_fragment_like(tdKgdKaccum);
++        clear(zero16);
++        cute::copy(gmem_tiled_copy_dKVaccum, zero16, tdKgdKaccum);
++        cute::copy(gmem_tiled_copy_dKVaccum, zero16, tdVgdVaccum);
++    } else {
++        clear(acc_dv);
++        clear(acc_dk);
++    }
+ 
+     const float alibi_slope = !Has_alibi || params.alibi_slopes_ptr == nullptr ? 0.0f : reinterpret_cast<float *>(params.alibi_slopes_ptr)[bidb * params.alibi_slopes_batch_stride + bidh] / params.scale_softmax;
+     FLASH_NAMESPACE::Alibi<Is_causal> alibi(alibi_slope, binfo.actual_seqlen_k, binfo.actual_seqlen_q);
+@@ -675,7 +696,16 @@ inline __device__ void compute_dq_dk_dv_1colblock(const Params &params, const in
+             clear(acc_dv16);
+             FLASH_NAMESPACE::gemm(acc_dv16, tdVrPt, tdVrdO, tdVsPt, tdVsdOt, tiled_mma_dkv_acc,
+                         smem_tiled_copy_PdSt, smem_tiled_copy_QdOt, smem_thr_copy_PdSt, smem_thr_copy_QdOt);
+-            FLASH_NAMESPACE::add_fp16_accum(acc_dv, acc_dv16);
++            if constexpr (Fp16dKV) {
++                CUTE_STATIC_ASSERT_V(size(acc_dv16) == size(tdVgdVaccum));
++                Tensor acc_dv16_u32 = recast<uint32_t>(acc_dv16);
++                #pragma unroll
++                for (int i = 0; i < size(acc_dv16_u32); ++i) {
++                    FLASH_NAMESPACE::red_add_f16x2(&tdVgdVaccum(2 * i), acc_dv16_u32(i));
++                }
++            } else {
++                FLASH_NAMESPACE::add_fp16_accum(acc_dv, acc_dv16);
++            }
+         } else {
+             FLASH_NAMESPACE::gemm(acc_dv, tdVrPt, tdVrdO, tdVsPt, tdVsdOt, tiled_mma_dkv,
+                         smem_tiled_copy_PdSt, smem_tiled_copy_QdOt, smem_thr_copy_PdSt, smem_thr_copy_QdOt);
+@@ -758,7 +788,16 @@ inline __device__ void compute_dq_dk_dv_1colblock(const Params &params, const in
+             clear(acc_dk16);
+             FLASH_NAMESPACE::gemm(acc_dk16, tdKrdSt, tdKrQt, tdKsdSt, tdKsQt, tiled_mma_dkv_acc,
+                         smem_tiled_copy_PdSt, smem_tiled_copy_QdOt, smem_thr_copy_PdSt, smem_thr_copy_QdOt);
+-            FLASH_NAMESPACE::add_fp16_accum(acc_dk, acc_dk16);
++            if constexpr (Fp16dKV) {
++                CUTE_STATIC_ASSERT_V(size(acc_dk16) == size(tdKgdKaccum));
++                Tensor acc_dk16_u32 = recast<uint32_t>(acc_dk16);
++                #pragma unroll
++                for (int i = 0; i < size(acc_dk16_u32); ++i) {
++                    FLASH_NAMESPACE::red_add_f16x2(&tdKgdKaccum(2 * i), acc_dk16_u32(i));
++                }
++            } else {
++                FLASH_NAMESPACE::add_fp16_accum(acc_dk, acc_dk16);
++            }
+         } else {
+             FLASH_NAMESPACE::gemm(acc_dk, tdKrdSt, tdKrQt, tdKsdSt, tdKsQt, tiled_mma_dkv,
+                         smem_tiled_copy_PdSt, smem_tiled_copy_QdOt, smem_thr_copy_PdSt, smem_thr_copy_QdOt);
+@@ -800,6 +839,16 @@ inline __device__ void compute_dq_dk_dv_1colblock(const Params &params, const in
+ 
+     // Epilogue
+ 
++    if constexpr (Fp16dKV) {
++        Tensor tdKVrdKVaccum = make_fragment_like(tdKgdKaccum);
++        cute::copy(gmem_tiled_copy_dKVaccum, tdKgdKaccum, tdKVrdKVaccum);
++        #pragma unroll
++        for (int i = 0; i < size(acc_dk); ++i) { acc_dk(i) = static_cast<float>(tdKVrdKVaccum(i)); }
++        cute::copy(gmem_tiled_copy_dKVaccum, tdVgdVaccum, tdKVrdKVaccum);
++        #pragma unroll
++        for (int i = 0; i < size(acc_dv); ++i) { acc_dv(i) = static_cast<float>(tdKVrdKVaccum(i)); }
++    }
++
+     if (Is_dropout) {
+         #pragma unroll
+         for (int i = 0; i < size(acc_dv); ++i) { acc_dv(i) *= params.rp_dropout; }
+diff --git a/csrc/flash_attn/src/kernel_traits.h b/csrc/flash_attn/src/kernel_traits.h
+index c92dc86..8e614cd 100644
+--- a/csrc/flash_attn/src/kernel_traits.h
++++ b/csrc/flash_attn/src/kernel_traits.h
+@@ -214,6 +214,7 @@ struct Flash_bwd_kernel_traits : public Base {
+     static constexpr bool Fp16Acc = false;
+     static constexpr bool Fp16AccS = false;
+     static constexpr bool Fp16dQ = false;
++    static constexpr bool Fp16dKV = false;
+     using TiledMmaSdPAcc = TiledMmaSdP;
+     using TiledMmadKVAcc = TiledMmadKV;
+     using TiledMmadQAcc = TiledMmadQ;
+@@ -365,7 +366,8 @@ struct Flash_bwd_kernel_traits : public Base {
+ // accumulation: fp16 accumulation of QK^T alone puts dK and dV at about 2x the error.
+ template<int kHeadDim_, int kBlockM_, int kBlockN_, int kNWarps_,
+          int AtomLayoutMSdP_, int AtomLayoutNdKV, int AtomLayoutMdQ,
+-         bool Is_V_in_regs_, bool No_double_buffer_, bool Fp16AccS_ = false, bool Fp16dQ_ = false>
++         bool Is_V_in_regs_, bool No_double_buffer_, bool Fp16AccS_ = false, bool Fp16dQ_ = false,
++         bool Fp16dKV_ = false>
+ struct Flash_bwd_fp16acc_kernel_traits
+     : public Flash_bwd_kernel_traits<kHeadDim_, kBlockM_, kBlockN_, kNWarps_, AtomLayoutMSdP_,
+                                      AtomLayoutNdKV, AtomLayoutMdQ, Is_V_in_regs_,
+@@ -374,6 +376,8 @@ struct Flash_bwd_fp16acc_kernel_traits
+     static constexpr bool Fp16AccS = Fp16AccS_;
+     // dQ's fp16 fragment goes to an fp16 dq_accum by reduction, with no fp32 fragment between
+     static constexpr bool Fp16dQ = Fp16dQ_;
++    // dK and dV: fp16 fragments reduced into fp16 scratch each tile, read back in the epilogue
++    static constexpr bool Fp16dKV = Fp16dKV_;
+     using MmaAcc = MMA_Atom<SM80_16x8x16_F16F16F16F16_TN>;
+     using TiledMmaSdPAcc = TiledMMA<
+         MmaAcc,
+diff --git a/flash_attn.egg-info/PKG-INFO b/flash_attn.egg-info/PKG-INFO
+index 62e6943..d9d582a 100644
+--- a/flash_attn.egg-info/PKG-INFO
++++ b/flash_attn.egg-info/PKG-INFO
+@@ -1,6 +1,6 @@
+ Metadata-Version: 2.4
+ Name: flash_attn
+-Version: 2.8.3+sm120.dq16.dev
++Version: 2.8.3+sm120.dqkv16.dev
+ Summary: Flash Attention: Fast and Memory-Efficient Exact Attention
+ Home-page: https://github.com/Dao-AILab/flash-attention
+ Author: Tri Dao

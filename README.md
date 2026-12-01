@@ -23,33 +23,25 @@ CUDA 13, CPython ≥ 3.10. Windows: the `win_amd64` wheel of
 
 ## Error
 
-Relative L2 distance from fp32 SDPA, ×10⁻³, on captured calls of real steps (median per σ band; the
-range is over σ 0.1–0.9). Stock is FA2's bf16 backward; ours is the fp16acc backward with the fp16
-`dq_accum`, shift 0.
+Relative L2 distance from fp32 SDPA, ×10⁻³, median over captured calls of real steps (σ 0.1–0.9),
+this release on an RTX 5070 Ti. Stock is FA2's bf16 backward; ours is the fp16acc backward with the
+fp16 `dq_accum` at each model's shift.
 
-MOSS-Image, 62 self-attention calls of LoRA steps:
-
-| | stock | ours |
-|---|---|---|
-| dQ | 4.73–5.08 | 4.71–5.05 |
-| dK | 2.72–3.12 | 2.43–2.80 |
-| dV | 2.07–2.25 | 1.67–1.69 |
-
-Anima, 24 self-attention calls:
+Anima, shift 0, 24 self-attention / 24 cross-attention calls:
 
 | | stock | ours |
 |---|---|---|
-| dQ | 2.80–3.55 | 2.95–3.58 |
-| dK | 2.32–2.67 | 1.99–2.06 |
-| dV | 2.15–2.31 | 1.70–1.72 |
+| dQ | 3.17 / 2.15 | 3.30 / 1.72 |
+| dK | 2.47 / 1.92 | 1.99 / 1.73 |
+| dV | 2.20 / 2.06 | 1.70 / 1.69 |
 
-Anima, 24 cross-attention calls (512 keys):
+MOSS-Image, shift -2, 62 self-attention calls of LoRA steps:
 
 | | stock | ours |
 |---|---|---|
-| dQ | 2.03–2.22 | 1.72–1.74 |
-| dK | 1.91–2.02 | 1.68–1.79 |
-| dV | 2.02–2.23 | 1.68–1.73 |
+| dQ | 4.84 | 4.75 |
+| dK | 2.78 | 2.50 |
+| dV | 2.19 | 1.69 |
 
 The PV forward's O is 0.96–1.00x the bf16 forward's distance on the Anima calls. A MOSS-Image
 LoRA's gradient (252 block linears, six images) is 0.992–1.001x the fp32-`dq_accum` backward's

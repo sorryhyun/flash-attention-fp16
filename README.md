@@ -58,15 +58,15 @@ MOSS-Image t2i, 4,600 tokens:
 
 | | stock | ours | |
 |---|---|---|---|
-| forward | 2.925 | 2.404 | 1.22x |
-| forward + backward | 10.173 | 7.903 | 1.29x |
+| fwd | 2.925 | 2.404 | 1.22x |
+| fwd+bwd | 10.173 | 7.903 | 1.29x |
 
 MOSS-Image i2i, 8,192 tokens:
 
 | | stock | ours | |
 |---|---|---|---|
-| forward | 8.850 | 6.913 | 1.28x |
-| forward + backward | 31.168 | 23.570 | 1.32x |
+| fwd | 8.850 | 6.913 | 1.28x |
+| fwd+bwd | 31.168 | 23.570 | 1.32x |
 
 `flash_attn_f16in_func` on fp16 input, where a compiled step fuses the casts into the producer:
 2.19 and 7.66 ms at 4,600 tokens, 6.51 and 23.15 ms at 8,192.

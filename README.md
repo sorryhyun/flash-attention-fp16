@@ -38,26 +38,26 @@ fp32-`dq_accum` backward's distance from fp32, where two passes of that backward
 
 ## Speed
 
-ms per call, RTX 5070 Ti, bf16. Each row changes one thing.
+ms per call, RTX 5070 Ti, random bf16 input, 24 heads of 128, self-attention. Stock is upstream
+FlashAttention 2.8.3 (mjun0812's cu132 / torch 2.14 wheel); ours is `flash_attn_func` with every
+switch at its default, casts included.
 
-| | MOSS self, 24 heads, 4.6k tokens | Anima self, 16 heads, 4.1k | Anima cross, 512 keys |
+MOSS-Image t2i, 4,600 tokens:
+
+| | stock | ours | |
 |---|---|---|---|
-| 128×32 forward tile, against 128×64 | 2.831 → 2.684 | 1.582 → 1.499 | 0.209 → 0.187 |
-| PV fp16acc forward, against bf16 | 2.801 → 2.436 | 1.550 → 1.327 | |
-| fp16acc backward, against stock | 6.992 → 5.628 | 3.787 → 2.973 | 0.607 → 0.619 |
-| fp16 `dq_accum`, against fp32 (backward's three kernels) | 5.318 → 5.084 | 2.819 → 2.707 | 0.491 → 0.435 |
-| `flash_attn_f16in_func`, against bf16 input | 5.49 → 5.19 (backward) | | 0.823 → 0.770 (forward + backward) |
+| forward | 2.925 | 2.404 | 1.22x |
+| forward + backward | 10.173 | 7.903 | 1.29x |
 
-Compiled training steps:
+MOSS-Image i2i, 8,192 tokens:
 
-| | MOSS-Image | Anima |
-|---|---|---|
-| fp16acc backward | step 1071–1082 → 1022 ms | |
-| fp16 input | forward + backward 964.0 → 944.2 ms | step 392 → 380 ms |
-| fp16 `dq_accum` | backward 654.1 → 645.4 ms | backward 242.8 → 237.0 ms |
+| | stock | ours | |
+|---|---|---|---|
+| forward | 8.850 | 6.913 | 1.28x |
+| forward + backward | 31.168 | 23.570 | 1.32x |
 
-A MOSS-Image 1024² render (int8 base, 50 steps, CFG 3) goes from 10.6–10.9 s to 10.3 s with the PV
-forward.
+`flash_attn_f16in_func` on fp16 input, where a compiled step fuses the casts into the producer:
+2.19 and 7.66 ms at 4,600 tokens, 6.51 and 23.15 ms at 8,192.
 
 ## Switches
 

@@ -2,6 +2,30 @@
 
 Findings behind the current build, and what was tried and left out.
 
+## Each change on its own
+
+ms per call, RTX 5070 Ti, bf16; each row changes one thing against the build before it.
+
+| | MOSS self, 24 heads, 4.6k tokens | Anima self, 16 heads, 4.1k | Anima cross, 512 keys |
+|---|---|---|---|
+| 128×32 forward tile, against 128×64 | 2.831 → 2.684 | 1.582 → 1.499 | 0.209 → 0.187 |
+| PV fp16acc forward, against bf16 | 2.801 → 2.436 | 1.550 → 1.327 | |
+| fp16acc backward, against stock | 6.992 → 5.628 | 3.787 → 2.973 | 0.607 → 0.619 |
+| fp16 `dq_accum`, against fp32 (backward's three kernels) | 5.318 → 5.084 | 2.819 → 2.707 | 0.491 → 0.435 |
+| `flash_attn_f16in_func`, against bf16 input | 5.49 → 5.19 (backward) | | 0.823 → 0.770 (forward + backward) |
+
+Compiled training steps:
+
+| | MOSS-Image | Anima |
+|---|---|---|
+| fp16acc backward | step 1071–1082 → 1022 ms | |
+| fp16 input | forward + backward 964.0 → 944.2 ms | step 392 → 380 ms |
+| fp16 `dq_accum` | backward 654.1 → 645.4 ms | backward 242.8 → 237.0 ms |
+
+A MOSS-Image 1024² render (int8 base, 50 steps, CFG 3) went from 10.6–10.9 s to 10.3 s with the PV
+forward. The README's stock-against-ours tables come from `fa2_readme_speed.py` in the private
+research checkout (2026-12-01, two jobs per wheel alternated, medians within 0.02 ms of each other).
+
 ## The fp16acc backward under ncu
 
 Under ncu with locked clocks the fp16acc backward kernel runs the tensor pipe 74% of the time against

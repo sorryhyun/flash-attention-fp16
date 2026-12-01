@@ -59,9 +59,24 @@ instructions did not mean less time on this kernel.
 
 `patches/dq16.patch`, after the shipped patches; `FLASH_ATTN_FP16ACC_DQ=16` turns it on. dQ's fp16
 fragment goes to an fp16 `dq_accum` by reduction, with no fp32 drain. Measured 2026-12-01: the MOSS
-main backward kernel 172 and 177 µs faster in two builds, dQ's median error 1.01–1.05x stock FA2's.
-Its range on real MOSS steps, LoRA-gradient ratio and training-step time are not run:
-[`report_dq.md`](report_dq.md), section 2.
+main backward kernel 172 and 177 µs faster in two builds, dQ's median error 1.01–1.05x stock FA2's
+([`report_dq.md`](report_dq.md), section 2). On real steps the same day (section 4): the MOSS LoRA
+gradient inside the gap of two shipped passes, a compiled step's backward 9.9 ms faster on MOSS and
+5.8 ms on Anima. Its range does not hold on MOSS at scale 1: the partial sums of blocks 40 and 41
+come within 3.8x of fp16's limit on t2i steps and 2.7x on i2i.
+
+`patches/dq16_shift.patch`, after it: a second variant of the kernel with dS times 2^-4
+(`FLASH_ATTN_FP16ACC_DQ_SHIFT=-4`), at the same speed. A scale under 1 costs Anima's dK from 2^-1
+on and costs MOSS's late blocks nothing down to 2^-4 (section 5). The shift goes by model, from an
+environment variable (the user's decision, 2026-12-01). Not in `build.sh`: the -2 variant MOSS
+would take is not built and the gates have not been run on it (Open).
+
+## A runtime scale on dS (dropped)
+
+`patches/dropped/dq16_runtime_scale.patch`, after `dq16.patch`: dS times 2^n from a kernel
+parameter, the instrument of the scale sweep. With the constant turned into a parameter dq16's gain
+on the MOSS shape fell from 172 µs to 105; as a compile-time variant it is back at 163.
+[`report_dq.md`](report_dq.md), sections 5 and 6.
 
 ## dK and dV by reduction (dqkv16; dropped)
 

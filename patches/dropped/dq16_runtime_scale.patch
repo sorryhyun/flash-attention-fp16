@@ -1,0 +1,80 @@
+diff --git a/csrc/flash_attn/flash_api.cpp b/csrc/flash_attn/flash_api.cpp
+index 3aeb0cd..c612b85 100644
+--- a/csrc/flash_attn/flash_api.cpp
++++ b/csrc/flash_attn/flash_api.cpp
+@@ -1044,6 +1044,10 @@ mha_bwd(const Tensor &dout,  // batch_size x seqlen_q x num_heads, x multiple_of
+     // FLASH_ATTN_FP16ACC_DQ=16: dq_accum is read as fp16 (the first half of the fp32 buffer)
+     const char *dq_env = std::getenv("FLASH_ATTN_FP16ACC_DQ");
+     params.fp16acc_dq16 = fp16acc && !params.fp16acc_s && dq_env && dq_env[0] == '1' && dq_env[1] == '6';
++    // FLASH_ATTN_FP16ACC_DQ_SHIFT=n (-12..12, with DQ=16): dS, and with it dq_accum, times 2^n
++    const char *dq_shift_env = std::getenv("FLASH_ATTN_FP16ACC_DQ_SHIFT");
++    const int dq_shift = dq_shift_env ? std::atoi(dq_shift_env) : 0;
++    params.fp16acc_dq_scale = std::ldexp(1.0f, dq_shift < -12 ? -12 : dq_shift > 12 ? 12 : dq_shift);
+     params.do_in_ptr = fp16acc ? dout_bf16.data_ptr() : nullptr;
+ 
+     auto launch = fp16acc ? &run_mha_bwd_fp16acc : &run_mha_bwd;
+diff --git a/csrc/flash_attn/src/flash.h b/csrc/flash_attn/src/flash.h
+index b96dcea..c0c9a50 100644
+--- a/csrc/flash_attn/src/flash.h
++++ b/csrc/flash_attn/src/flash.h
+@@ -170,6 +170,10 @@ struct Flash_bwd_params : public Flash_fwd_params {
+     bool fp16acc_s;
+     // fp16acc: dq_accum holds fp16 and takes the dQ fragment by red.add.f16x2
+     bool fp16acc_dq16;
++    // fp16acc_dq16: dS carries this power of two, so dq_accum and dK's fragments do too; convert_dQ
++    // and the epilogue divide it back. Under 1 it buys range in dq_accum, above 1 it lifts small sums
++    // out of fp16's subnormals.
++    float fp16acc_dq_scale;
+ 
+     // To accumulate dQ
+     void *__restrict__ dq_accum_ptr;
+diff --git a/csrc/flash_attn/src/flash_bwd_kernel.h b/csrc/flash_attn/src/flash_bwd_kernel.h
+index fb09a2d..80fafb1 100644
+--- a/csrc/flash_attn/src/flash_bwd_kernel.h
++++ b/csrc/flash_attn/src/flash_bwd_kernel.h
+@@ -103,6 +103,8 @@ inline __device__ void compute_dq_dk_dv_1colblock(const Params &params, const in
+     // P is stored times this so P * dO stays above fp16's subnormal range in a near-uniform
+     // attention (block 0). P <= 1 and |dO| <= 1 keep 64 queries under 16384.
+     constexpr float kPGain = 256.f;
++    // Fp16dQ: dS times params.fp16acc_dq_scale, divided back from dQ in convert_dQ and from dK below
++    [[maybe_unused]] const float ds_mul = params.fp16acc_dq_scale / kPGain;
+ 
+     const BlockInfo</*Varlen=*/!Is_even_MN> binfo(params, bidb);
+     if (n_block * kBlockN >= binfo.actual_seqlen_k) return;
+@@ -624,7 +626,8 @@ inline __device__ void compute_dq_dk_dv_1colblock(const Params &params, const in
+             #pragma unroll
+             for (int ni = 0; ni < size<1>(dS); ++ni) {
+                 float scaled_ds = pointwise_mult(scores(mi, ni), dS(mi, ni), dP_sum(mi));
+-                if constexpr (Fp16Acc) { scaled_ds /= kPGain; }
++                if constexpr (Fp16dQ) { scaled_ds *= ds_mul; }
++                else if constexpr (Fp16Acc) { scaled_ds /= kPGain; }
+                 if constexpr (Is_softcap) { scaled_ds *= dtanh(mi, ni); }
+                 dS(mi, ni) = scaled_ds;
+             }
+@@ -808,9 +811,10 @@ inline __device__ void compute_dq_dk_dv_1colblock(const Params &params, const in
+     for (int i = 0; i < size(acc_dk); ++i) { acc_dk(i) *= params.scale_softmax_rp_dropout; }
+     if constexpr (Fp16Acc) {
+         const float do_scale = params.do_scale_ptr[bidb * params.h + bidh];
++        const float dk_scale = Fp16dQ ? do_scale / params.fp16acc_dq_scale : do_scale;
+         #pragma unroll
+         for (int i = 0; i < size(acc_dk); ++i) {
+-            acc_dk(i) *= do_scale;
++            acc_dk(i) *= dk_scale;
+             acc_dv(i) *= do_scale / kPGain;
+         }
+     }
+diff --git a/csrc/flash_attn/src/flash_bwd_preprocess_kernel.h b/csrc/flash_attn/src/flash_bwd_preprocess_kernel.h
+index 98b2989..d2a803b 100644
+--- a/csrc/flash_attn/src/flash_bwd_preprocess_kernel.h
++++ b/csrc/flash_attn/src/flash_bwd_preprocess_kernel.h
+@@ -313,7 +313,9 @@ inline __device__ void convert_dQ(const Params &params, const int nsplits) {
+     #pragma unroll
+     for (int i = 0; i < size(acc_dq); ++i) { acc_dq(i) *= params.scale_softmax_rp_dropout; }
+     if constexpr (Kernel_traits::Fp16Acc) {
+-        const float do_scale = params.do_scale_ptr[bidb * params.h + bidh];
++        const float do_scale = Kernel_traits::Fp16dQ
++            ? params.do_scale_ptr[bidb * params.h + bidh] / params.fp16acc_dq_scale
++            : params.do_scale_ptr[bidb * params.h + bidh];
+         #pragma unroll
+         for (int i = 0; i < size(acc_dq); ++i) { acc_dq(i) *= do_scale; }
+     }

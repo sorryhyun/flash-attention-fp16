@@ -2,7 +2,7 @@
 
 Started from PyTorch's blog post on low-precision FlashAttention-4. This file covers what the post did,
 what this kernel measured, and what to try on it. Steps 2 and 4 ran on 2026-12-01, step 3 on the Anima
-capture only, and H3 was added and run the same day: [report_dq.md](report_dq.md), summarised under
+capture and then on MOSS training steps, and H3 was added and run the same day: [report_dq.md](report_dq.md), summarised under
 Outcome below. Step 1 (H1) has not been run. The sections before Outcome stand as written before the
 runs.
 
@@ -128,13 +128,19 @@ Numbers, jobs and raw files: [report_dq.md](report_dq.md). All on an RTX 5070 Ti
 
 - Step 2, ncu on the shipped build: `lg_throttle` 0.94% on the MOSS shape and 0.86% on Anima's, L2
   throughput 62% of peak, each sector of `dq_accum` missing once.
-- Step 3, on the Anima capture only: the final `dq_accum` reaches 288 in kernel units and its partial
+- Step 3, on the Anima capture: the final `dq_accum` reaches 288 in kernel units and its partial
   sums at most 307, 213x under 65504, with no scale. 44.5% of the final values are below 2^-14.
 - Step 4, H2 (`patches/dq16.patch`, `FLASH_ATTN_FP16ACC_DQ=16`): the MOSS main kernel ran 172 and
   177 µs faster than the shipped path in two builds (3.4% and 3.5%), the three backward kernels summed
   234–262 µs faster. dQ's median error is 1.01–1.05x stock FA2's (shipped: 0.92–0.97x), dK and dV
-  unchanged, no non-finite gradient. Recorded as passed on the calls measured. Not run: the range on
-  real MOSS steps, the MOSS LoRA-gradient ratio, a training step.
+  unchanged, no non-finite gradient. Recorded as passed on the calls measured.
+- Step 4's remaining gates, on real steps (report_dq.md, section 4): the MOSS LoRA-gradient ratio
+  0.992–1.001x the shipped path's (two shipped passes: 0.985–1.002x), recorded as passed; a compiled
+  step's backward 9.89 ± 0.51 ms faster on MOSS and 5.8 ms on Anima, recorded as passed.
+- Step 3 on MOSS: the final `dq_accum` reaches 1349 on t2i steps and 2055 on i2i, its partial-sum
+  bound 17,169 and 23,977 (3.8x and 2.7x under 65504), all of it in blocks 40 and 41. Recorded as
+  not passed at scale 1. A scale under 1 on dS costs Anima's dK and costs MOSS's late blocks
+  nothing (section 5); a 2^-4 variant of the kernel runs at dq16's speed (section 6).
 - H3 (`patches/dropped/dqkv16.patch`): the MOSS main kernel ran 878 µs slower than dq16 (18%) and
   700 µs slower than the shipped path, with 21% fewer instructions than shipped, `lg_throttle` at
   8.8% and the L2 at 81% of peak. dK's partial sums came within 1.7x of fp16's limit on the Anima

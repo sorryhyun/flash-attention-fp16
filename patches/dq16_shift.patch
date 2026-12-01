@@ -1,0 +1,120 @@
+diff --git a/csrc/flash_attn/flash_api.cpp b/csrc/flash_attn/flash_api.cpp
+index 3aeb0cd..f6bbceb 100644
+--- a/csrc/flash_attn/flash_api.cpp
++++ b/csrc/flash_attn/flash_api.cpp
+@@ -1044,6 +1044,9 @@ mha_bwd(const Tensor &dout,  // batch_size x seqlen_q x num_heads, x multiple_of
+     // FLASH_ATTN_FP16ACC_DQ=16: dq_accum is read as fp16 (the first half of the fp32 buffer)
+     const char *dq_env = std::getenv("FLASH_ATTN_FP16ACC_DQ");
+     params.fp16acc_dq16 = fp16acc && !params.fp16acc_s && dq_env && dq_env[0] == '1' && dq_env[1] == '6';
++    // FLASH_ATTN_FP16ACC_DQ_SHIFT=-4 (with DQ=16): the variant with dS, and so dq_accum, times 2^-4
++    const char *dq_shift_env = std::getenv("FLASH_ATTN_FP16ACC_DQ_SHIFT");
++    params.fp16acc_dq_shift = dq_shift_env && std::atoi(dq_shift_env) == -4 ? -4 : 0;
+     params.do_in_ptr = fp16acc ? dout_bf16.data_ptr() : nullptr;
+ 
+     auto launch = fp16acc ? &run_mha_bwd_fp16acc : &run_mha_bwd;
+diff --git a/csrc/flash_attn/src/flash.h b/csrc/flash_attn/src/flash.h
+index b96dcea..823aad1 100644
+--- a/csrc/flash_attn/src/flash.h
++++ b/csrc/flash_attn/src/flash.h
+@@ -170,6 +170,8 @@ struct Flash_bwd_params : public Flash_fwd_params {
+     bool fp16acc_s;
+     // fp16acc: dq_accum holds fp16 and takes the dQ fragment by red.add.f16x2
+     bool fp16acc_dq16;
++    // fp16acc_dq16: the kernel variant whose dS carries 2^this (0 or -4)
++    int fp16acc_dq_shift;
+ 
+     // To accumulate dQ
+     void *__restrict__ dq_accum_ptr;
+diff --git a/csrc/flash_attn/src/flash_bwd_hdim128_fp16acc_sm80.cu b/csrc/flash_attn/src/flash_bwd_hdim128_fp16acc_sm80.cu
+index fd67b3a..6cce5ed 100644
+--- a/csrc/flash_attn/src/flash_bwd_hdim128_fp16acc_sm80.cu
++++ b/csrc/flash_attn/src/flash_bwd_hdim128_fp16acc_sm80.cu
+@@ -59,6 +59,8 @@ void run_mha_bwd_fp16acc(Flash_bwd_params &params, cudaStream_t stream) {
+     } else {
+         if (params.fp16acc_s) {
+             run_flash_bwd_fp16acc<Flash_bwd_fp16acc_kernel_traits<128, 64, 64, 8, 4, 2, 2, true, false, true>>(params, stream);
++        } else if (params.fp16acc_dq16 && params.fp16acc_dq_shift == -4) {
++            run_flash_bwd_fp16acc<Flash_bwd_fp16acc_kernel_traits<128, 64, 64, 8, 4, 2, 2, true, false, false, true, -4>>(params, stream);
+         } else if (params.fp16acc_dq16) {
+             run_flash_bwd_fp16acc<Flash_bwd_fp16acc_kernel_traits<128, 64, 64, 8, 4, 2, 2, true, false, false, true>>(params, stream);
+         } else {
+diff --git a/csrc/flash_attn/src/flash_bwd_kernel.h b/csrc/flash_attn/src/flash_bwd_kernel.h
+index fb09a2d..c7126fb 100644
+--- a/csrc/flash_attn/src/flash_bwd_kernel.h
++++ b/csrc/flash_attn/src/flash_bwd_kernel.h
+@@ -103,6 +103,9 @@ inline __device__ void compute_dq_dk_dv_1colblock(const Params &params, const in
+     // P is stored times this so P * dO stays above fp16's subnormal range in a near-uniform
+     // attention (block 0). P <= 1 and |dO| <= 1 keep 64 queries under 16384.
+     constexpr float kPGain = 256.f;
++    // Fp16dQ: dS times 2^dQShift, divided back from dQ in convert_dQ and from dK in the epilogue
++    constexpr int dQShift = Kernel_traits::dQShift;
++    constexpr float kdQScale = dQShift >= 0 ? float(1 << dQShift) : 1.f / float(1 << -dQShift);
+ 
+     const BlockInfo</*Varlen=*/!Is_even_MN> binfo(params, bidb);
+     if (n_block * kBlockN >= binfo.actual_seqlen_k) return;
+@@ -624,7 +627,8 @@ inline __device__ void compute_dq_dk_dv_1colblock(const Params &params, const in
+             #pragma unroll
+             for (int ni = 0; ni < size<1>(dS); ++ni) {
+                 float scaled_ds = pointwise_mult(scores(mi, ni), dS(mi, ni), dP_sum(mi));
+-                if constexpr (Fp16Acc) { scaled_ds /= kPGain; }
++                if constexpr (dQShift != 0) { scaled_ds *= kdQScale / kPGain; }
++                else if constexpr (Fp16Acc) { scaled_ds /= kPGain; }
+                 if constexpr (Is_softcap) { scaled_ds *= dtanh(mi, ni); }
+                 dS(mi, ni) = scaled_ds;
+             }
+@@ -810,7 +814,7 @@ inline __device__ void compute_dq_dk_dv_1colblock(const Params &params, const in
+         const float do_scale = params.do_scale_ptr[bidb * params.h + bidh];
+         #pragma unroll
+         for (int i = 0; i < size(acc_dk); ++i) {
+-            acc_dk(i) *= do_scale;
++            acc_dk(i) *= do_scale / kdQScale;
+             acc_dv(i) *= do_scale / kPGain;
+         }
+     }
+diff --git a/csrc/flash_attn/src/flash_bwd_preprocess_kernel.h b/csrc/flash_attn/src/flash_bwd_preprocess_kernel.h
+index 98b2989..34d9893 100644
+--- a/csrc/flash_attn/src/flash_bwd_preprocess_kernel.h
++++ b/csrc/flash_attn/src/flash_bwd_preprocess_kernel.h
+@@ -313,7 +313,9 @@ inline __device__ void convert_dQ(const Params &params, const int nsplits) {
+     #pragma unroll
+     for (int i = 0; i < size(acc_dq); ++i) { acc_dq(i) *= params.scale_softmax_rp_dropout; }
+     if constexpr (Kernel_traits::Fp16Acc) {
+-        const float do_scale = params.do_scale_ptr[bidb * params.h + bidh];
++        constexpr int dQShift = Kernel_traits::dQShift;
++        constexpr float kdQScale = dQShift >= 0 ? float(1 << dQShift) : 1.f / float(1 << -dQShift);
++        const float do_scale = params.do_scale_ptr[bidb * params.h + bidh] / kdQScale;
+         #pragma unroll
+         for (int i = 0; i < size(acc_dq); ++i) { acc_dq(i) *= do_scale; }
+     }
+diff --git a/csrc/flash_attn/src/kernel_traits.h b/csrc/flash_attn/src/kernel_traits.h
+index c92dc86..2906695 100644
+--- a/csrc/flash_attn/src/kernel_traits.h
++++ b/csrc/flash_attn/src/kernel_traits.h
+@@ -214,6 +214,7 @@ struct Flash_bwd_kernel_traits : public Base {
+     static constexpr bool Fp16Acc = false;
+     static constexpr bool Fp16AccS = false;
+     static constexpr bool Fp16dQ = false;
++    static constexpr int dQShift = 0;
+     using TiledMmaSdPAcc = TiledMmaSdP;
+     using TiledMmadKVAcc = TiledMmadKV;
+     using TiledMmadQAcc = TiledMmadQ;
+@@ -365,7 +366,8 @@ struct Flash_bwd_kernel_traits : public Base {
+ // accumulation: fp16 accumulation of QK^T alone puts dK and dV at about 2x the error.
+ template<int kHeadDim_, int kBlockM_, int kBlockN_, int kNWarps_,
+          int AtomLayoutMSdP_, int AtomLayoutNdKV, int AtomLayoutMdQ,
+-         bool Is_V_in_regs_, bool No_double_buffer_, bool Fp16AccS_ = false, bool Fp16dQ_ = false>
++         bool Is_V_in_regs_, bool No_double_buffer_, bool Fp16AccS_ = false, bool Fp16dQ_ = false,
++         int dQShift_ = 0>
+ struct Flash_bwd_fp16acc_kernel_traits
+     : public Flash_bwd_kernel_traits<kHeadDim_, kBlockM_, kBlockN_, kNWarps_, AtomLayoutMSdP_,
+                                      AtomLayoutNdKV, AtomLayoutMdQ, Is_V_in_regs_,
+@@ -374,6 +376,9 @@ struct Flash_bwd_fp16acc_kernel_traits
+     static constexpr bool Fp16AccS = Fp16AccS_;
+     // dQ's fp16 fragment goes to an fp16 dq_accum by reduction, with no fp32 fragment between
+     static constexpr bool Fp16dQ = Fp16dQ_;
++    // Fp16dQ: dS carries 2^dQShift, so dq_accum and dK's fragments do too; convert_dQ and the
++    // epilogue divide it back. Under 0 it buys range for a caller whose dQ sums run large.
++    static constexpr int dQShift = dQShift_;
+     using MmaAcc = MMA_Atom<SM80_16x8x16_F16F16F16F16_TN>;
+     using TiledMmaSdPAcc = TiledMMA<
+         MmaAcc,

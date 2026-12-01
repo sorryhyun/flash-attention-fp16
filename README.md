@@ -180,8 +180,10 @@ git diff > $HERE/patches/<name>.patch
   `atomicAdd(__half2 *)` is `ATOM` and a CAS spin on sm_120, and a PTX `red.global.add.noftz.f16x2` is
   the `REDG` an fp32 `atomicAdd` gets.
 
-Patches outside `build.sh`: `dq16.patch` (an fp16 `dq_accum`; measured, gates open:
-[`report_dq.md`](report_dq.md)) and `patches/dropped/`.
+Patches outside `build.sh`: `dq16.patch` (an fp16 `dq_accum`) with `dq16_shift.patch` (its variant
+with dS times 2^-4, for callers whose dQ sums run large), measured in [`report_dq.md`](report_dq.md);
+the shift will go by model from an environment variable, and its build and gates are open; and
+`patches/dropped/`.
 
 ## Licence
 

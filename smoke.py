@@ -1,6 +1,6 @@
 """Runs an unpacked wheel on an sm_120 card: head dims 64, 72 (the 96 kernel), 128 and 256 give
 finite gradients, 72 and 256 (causal, GQA, varlen) match SDPA, the fp16acc forward is on by default
-above 1024 keys, 160 raises.
+above 1024 keys, the fp16 dQ accumulator is the default and its two switches take, 160 raises.
 
     python smoke.py <folder the wheel was unpacked to>
 """
@@ -93,6 +93,26 @@ fp16acc = grads(24, 128)
 distance = ((fp16acc - stock).norm() / stock.norm()).item()
 print(f"head dim 128: finite, fp16acc is {distance:.4f} from stock")
 assert distance < 0.01
+
+# dq16 (an fp16 dq_accum) is the default; FLASH_ATTN_FP16ACC_DQ=32 takes the fp32 buffer
+os.environ["FLASH_ATTN_FP16ACC_DQ"] = "32"
+dq32 = grads(24, 128)
+os.environ.pop("FLASH_ATTN_FP16ACC_DQ")
+os.environ["FLASH_ATTN_FP16ACC_DQ_SHIFT"] = "-2"
+shifted = grads(24, 128)
+for name, other in (("DQ=32", dq32), ("DQ_SHIFT=-2", shifted)):
+    assert not torch.equal(other, fp16acc), f"{name} took the default path"
+    distance = ((other - fp16acc).norm() / stock.norm()).item()
+    print(f"dq16 default against {name}: {distance:.4f}")
+    assert distance < 0.01
+os.environ["FLASH_ATTN_FP16ACC_DQ_SHIFT"] = "-4"
+try:
+    grads(24, 128)
+except RuntimeError as e:
+    print(f"DQ_SHIFT=-4 raises: {e}")
+else:
+    raise AssertionError("DQ_SHIFT=-4 ran")
+os.environ.pop("FLASH_ATTN_FP16ACC_DQ_SHIFT")
 
 
 def fwd(lk):

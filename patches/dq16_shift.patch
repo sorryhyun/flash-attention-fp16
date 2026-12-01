@@ -1,40 +1,43 @@
 diff --git a/csrc/flash_attn/flash_api.cpp b/csrc/flash_attn/flash_api.cpp
-index 3aeb0cd..f6bbceb 100644
+index f084491..9e7fecd 100644
 --- a/csrc/flash_attn/flash_api.cpp
 +++ b/csrc/flash_attn/flash_api.cpp
-@@ -1044,6 +1044,9 @@ mha_bwd(const Tensor &dout,  // batch_size x seqlen_q x num_heads, x multiple_of
-     // FLASH_ATTN_FP16ACC_DQ=16: dq_accum is read as fp16 (the first half of the fp32 buffer)
+@@ -1045,6 +1045,12 @@ mha_bwd(const Tensor &dout,  // batch_size x seqlen_q x num_heads, x multiple_of
      const char *dq_env = std::getenv("FLASH_ATTN_FP16ACC_DQ");
-     params.fp16acc_dq16 = fp16acc && !params.fp16acc_s && dq_env && dq_env[0] == '1' && dq_env[1] == '6';
-+    // FLASH_ATTN_FP16ACC_DQ_SHIFT=-4 (with DQ=16): the variant with dS, and so dq_accum, times 2^-4
+     const bool dq32 = dq_env && dq_env[0] == '3' && dq_env[1] == '2';
+     params.fp16acc_dq16 = fp16acc && !params.fp16acc_s && !dq32;
++    // FLASH_ATTN_FP16ACC_DQ_SHIFT=-2: the dq16 variant with dS, and so dq_accum, times 2^-2 (range
++    // for MOSS-Image's last blocks); unset or 0 takes 2^0
 +    const char *dq_shift_env = std::getenv("FLASH_ATTN_FP16ACC_DQ_SHIFT");
-+    params.fp16acc_dq_shift = dq_shift_env && std::atoi(dq_shift_env) == -4 ? -4 : 0;
++    params.fp16acc_dq_shift = dq_shift_env && dq_shift_env[0] ? std::atoi(dq_shift_env) : 0;
++    STD_TORCH_CHECK(params.fp16acc_dq_shift == 0 || params.fp16acc_dq_shift == -2,
++                    "FLASH_ATTN_FP16ACC_DQ_SHIFT takes 0 or -2");
      params.do_in_ptr = fp16acc ? dout_bf16.data_ptr() : nullptr;
  
      auto launch = fp16acc ? &run_mha_bwd_fp16acc : &run_mha_bwd;
 diff --git a/csrc/flash_attn/src/flash.h b/csrc/flash_attn/src/flash.h
-index b96dcea..823aad1 100644
+index b96dcea..b263331 100644
 --- a/csrc/flash_attn/src/flash.h
 +++ b/csrc/flash_attn/src/flash.h
 @@ -170,6 +170,8 @@ struct Flash_bwd_params : public Flash_fwd_params {
      bool fp16acc_s;
      // fp16acc: dq_accum holds fp16 and takes the dQ fragment by red.add.f16x2
      bool fp16acc_dq16;
-+    // fp16acc_dq16: the kernel variant whose dS carries 2^this (0 or -4)
++    // fp16acc_dq16: the kernel variant whose dS carries 2^this (0 or -2)
 +    int fp16acc_dq_shift;
  
      // To accumulate dQ
      void *__restrict__ dq_accum_ptr;
 diff --git a/csrc/flash_attn/src/flash_bwd_hdim128_fp16acc_sm80.cu b/csrc/flash_attn/src/flash_bwd_hdim128_fp16acc_sm80.cu
-index fd67b3a..6cce5ed 100644
+index fd67b3a..83b14f6 100644
 --- a/csrc/flash_attn/src/flash_bwd_hdim128_fp16acc_sm80.cu
 +++ b/csrc/flash_attn/src/flash_bwd_hdim128_fp16acc_sm80.cu
 @@ -59,6 +59,8 @@ void run_mha_bwd_fp16acc(Flash_bwd_params &params, cudaStream_t stream) {
      } else {
          if (params.fp16acc_s) {
              run_flash_bwd_fp16acc<Flash_bwd_fp16acc_kernel_traits<128, 64, 64, 8, 4, 2, 2, true, false, true>>(params, stream);
-+        } else if (params.fp16acc_dq16 && params.fp16acc_dq_shift == -4) {
-+            run_flash_bwd_fp16acc<Flash_bwd_fp16acc_kernel_traits<128, 64, 64, 8, 4, 2, 2, true, false, false, true, -4>>(params, stream);
++        } else if (params.fp16acc_dq16 && params.fp16acc_dq_shift == -2) {
++            run_flash_bwd_fp16acc<Flash_bwd_fp16acc_kernel_traits<128, 64, 64, 8, 4, 2, 2, true, false, false, true, -2>>(params, stream);
          } else if (params.fp16acc_dq16) {
              run_flash_bwd_fp16acc<Flash_bwd_fp16acc_kernel_traits<128, 64, 64, 8, 4, 2, 2, true, false, false, true>>(params, stream);
          } else {

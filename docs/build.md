@@ -1,0 +1,62 @@
+# Building and changing the wheel
+
+## Release build
+
+```bash
+./build.sh /path/to/.venv/bin/python   # torch ≥ 2.12, nvcc on PATH, CUDA_HOME set, ninja
+python smoke.py <folder the wheel was unpacked to>
+```
+
+`build.sh` downloads the FlashAttention 2.8.3 sdist and applies, in order:
+
+| patch | |
+|---|---|
+| `sm120.patch` | `is_sm8x` also true on cc 12 in `run_mha_fwd_hdim128`, for the 128×32 tile sm86 / 89 use; `-std=c++20` for torch's headers |
+| `fp16acc.patch` | the fp16-accumulate backward |
+| `hdim64.patch` | head dim 64 alongside 128 |
+| `fwd_fp16acc.patch` | the PV fp16-accumulate forward |
+| `stable_abi.patch` | torch's stable ABI (`TORCH_TARGET_VERSION` 2.12), ops under `torch.ops.flash_attn_2` |
+| `f16in.patch` | fp16 Q, K, V with a bf16 `out` in `fwd` and with bf16 O / dO in `bwd`; the one-kernel dO max; `flash_attn_f16in_func` |
+| `hdim96.patch` | head dim 96 (PaddleOCR-VL's tower at 72), stock kernels |
+| `hdim256.patch` | head dim 256 (OvisOCR3's LM full-attention layers), stock kernels: forward 64×64 and the sm86 / 89 backward (99 KB smem, no dropout) |
+| `dq16.patch` | the fp16 `dq_accum` |
+| `dq16_shift.patch` | dq16's second instantiation with dS times 2^-2 |
+
+Each `cicc` takes about 5 GB: `MAX_JOBS=6` on a 64 GB box.
+
+## Windows
+
+The Windows wheel adds `patches/windows.patch` (host C++20, `_USE_MATH_DEFINES`, an exported
+`PyInit`) and is built with MSVC 2022 and `DISTUTILS_USE_SDK=1`. Set `VSLANG=1033` on a
+non-English Windows and build from a console: torch decodes `cl`'s version banner with the OEM code
+page, which fails on localized output or with no console attached.
+
+## Working on a patch
+
+A persistent tree whose first commit is the shipped build, so the new patch is its diff:
+
+```bash
+HERE=$PWD; W=/path/to/work; PY=/path/to/.venv/bin/python
+tar -xzf flash_attn-2.8.3.tar.gz -C $W && cd $W/flash_attn-2.8.3     # the sdist build.sh downloads
+for p in sm120 fp16acc hdim64 fwd_fp16acc stable_abi f16in hdim96 hdim256 dq16 dq16_shift; do
+  patch -p1 -s < $HERE/patches/$p.patch; done
+git init -q . && git add -A && git commit -qm "shipped patches"
+# edit csrc/flash_attn/, then:
+FLASH_ATTN_CUDA_ARCHS=120 FLASH_ATTENTION_FORCE_BUILD=TRUE BUILD_TARGET=cuda MAX_JOBS=6 \
+  FLASH_ATTN_TORCH_TARGET=2.12 FLASH_ATTN_LOCAL_VERSION=sm120.dev $PY setup.py bdist_wheel
+unzip -q dist/*.whl -d ../unpacked        # first on sys.path in the bench; the venv keeps its wheel
+git diff > $HERE/patches/<name>.patch
+```
+
+- A change to a kernel header rebuilds every translation unit: 9 to 14 minutes at `MAX_JOBS=6` with
+  head dims 64 and 128 only (leave `hdim96` and `hdim256` out of the loop for development).
+- A new path goes behind an environment variable read on each call, as one more traits
+  instantiation (`FLASH_ATTN_FP16ACC_DQ_SHIFT` in `dq16_shift.patch`). A scale passed as a kernel
+  parameter instead cost dq16 a third of its gain. The shipped path and the new one then run in one
+  process on one build, with the arms alternated.
+- To see what an intrinsic compiles to, build a ten-line `.cu` with `nvcc -arch=sm_120 -c` and read
+  `cuobjdump -sass` on the object; on the whole extension it takes minutes. CUDA 13.2's
+  `atomicAdd(__half2 *)` is `ATOM` and a CAS spin on sm_120, and a PTX `red.global.add.noftz.f16x2` is
+  the `REDG` an fp32 `atomicAdd` gets.
+
+Dropped patches are in `patches/dropped/`, each with its section in [`notes.md`](notes.md).

@@ -18,7 +18,7 @@ pipe fell to 72%. Not shipped.
 
 Released once, in `v2.8.3-sm120-hdim64-128-fp16acc-fwdpv-precast-cu132-torch2.12plus` (2026-11-04),
 and removed from the build the same day. The patch is kept in
-[`patches/dropped/precast.patch`](patches/dropped/precast.patch); it applies after `stable_abi.patch`.
+`patches/dropped/precast.patch`; it applies after `stable_abi.patch`.
 
 ### What it did
 
@@ -55,32 +55,48 @@ backward kernel 5106–5136 µs against 4861–4882 µs without it (MOSS self sh
 profiles of each build), +5.8%. SASS not read. As with draining every second tile, fewer drain
 instructions did not mean less time on this kernel.
 
-## fp16 `dq_accum` (dq16; built, not in the build)
+## fp16 `dq_accum` (dq16; in the build since 2026-12-01)
 
-`patches/dq16.patch`, after the shipped patches; `FLASH_ATTN_FP16ACC_DQ=16` turns it on. dQ's fp16
-fragment goes to an fp16 `dq_accum` by reduction, with no fp32 drain. Measured 2026-12-01: the MOSS
-main backward kernel 172 and 177 µs faster in two builds, dQ's median error 1.01–1.05x stock FA2's
-([`report_dq.md`](report_dq.md), section 2). On real steps the same day (section 4): the MOSS LoRA
-gradient inside the gap of two shipped passes, a compiled step's backward 9.9 ms faster on MOSS and
-5.8 ms on Anima. Its range does not hold on MOSS at scale 1: the partial sums of blocks 40 and 41
-come within 3.8x of fp16's limit on t2i steps and 2.7x on i2i.
+`patches/dq16.patch`: dQ's fp16 fragment goes to an fp16 `dq_accum` by reduction, with no fp32
+drain; the default, `FLASH_ATTN_FP16ACC_DQ=32` takes the fp32 buffer. Measured 2026-12-01 as an
+opt-in switch: the MOSS main backward kernel 172 and 177 µs faster in two builds, dQ's median error
+1.01–1.05x stock FA2's ([`reports/dq16.md`](../reports/dq16.md), section 2). On real steps the same day
+(section 4): the MOSS LoRA gradient inside the gap of two fp32-buffer passes, a compiled step's
+backward 9.9 ms faster on MOSS and 5.8 ms on Anima. At shift 0 the partial sums of MOSS's blocks 40
+and 41 come within 3.8x of fp16's limit on t2i steps and 2.7x on i2i.
 
-`patches/dq16_shift.patch`, after it: a second variant of the kernel with dS times 2^-4
-(`FLASH_ATTN_FP16ACC_DQ_SHIFT=-4`), at the same speed. A scale under 1 costs Anima's dK from 2^-1
-on and costs MOSS's late blocks nothing down to 2^-4 (section 5). The shift goes by model, from an
-environment variable (the user's decision, 2026-12-01). Not in `build.sh`: the -2 variant MOSS
-would take is not built and the gates have not been run on it (Open).
+`patches/dq16_shift.patch`: a second instantiation with dS times 2^-2
+(`FLASH_ATTN_FP16ACC_DQ_SHIFT=-2`). A scale under 1 costs Anima's dK from 2^-1 on and costs MOSS's
+late blocks nothing down to 2^-4, its early blocks nothing measured down to 2^-2 (section 5); the
+2^-4 instantiation ran at shift 0's speed (section 6). The shift goes by model, from the environment
+variable (the user's decision, 2026-12-01): anima_lora's MOSS trainer sets -2. The gates were not
+run again on the -2 build: the user released it on section 5's sweep, which measured -2 as a
+runtime scale.
 
 ## A runtime scale on dS (dropped)
 
 `patches/dropped/dq16_runtime_scale.patch`, after `dq16.patch`: dS times 2^n from a kernel
 parameter, the instrument of the scale sweep. With the constant turned into a parameter dq16's gain
 on the MOSS shape fell from 172 µs to 105; as a compile-time variant it is back at 163.
-[`report_dq.md`](report_dq.md), sections 5 and 6.
+[`reports/dq16.md`](../reports/dq16.md), sections 5 and 6.
 
 ## dK and dV by reduction (dqkv16; dropped)
 
 `patches/dropped/dqkv16.patch`, after `dq16.patch`. dK and dV's fp16 fragments reduced into fp16
 scratch each tile and read back by the block. 21% fewer instructions than the shipped kernel and 14%
 slower than it on the MOSS shape, with `lg_throttle` at 8.8% and the L2 at 81% of peak; dK's partial
-sums within 1.7x of fp16's limit on the Anima capture. [`report_dq.md`](report_dq.md), section 3.
+sums within 1.7x of fp16's limit on the Anima capture. [`reports/dq16.md`](../reports/dq16.md), section 3.
+
+## What `flash_attn_f16in_func`'s forward op returns
+
+The op `flash_attn::_flash_attn_forward_f16in` returns only O, the logsumexp and the RNG state.
+torch's activation-budget partitioner prices a node at the sum of its outputs, and an op that also
+returned its fp16 copies was recomputed in every block's backward. On the self shape O, dQ, dK and
+dV are bitwise equal to the bf16-input path; the backward drops its three casts and `abs` + `amax`
+on dO (one kernel, 44 µs). At 512 keys the call takes the PV forward, and O's distance from fp32
+goes from 2.18e-3 to 1.69e-3.
+
+## Stable ABI
+
+The stable-ABI wheel costs nothing measurable on a MOSS-Image training step (the precast table
+above: fwdpv per-torch 21.38 s against stable ABI 21.42 s over steps 20–40).

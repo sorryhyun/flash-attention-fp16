@@ -1,14 +1,15 @@
 diff --git a/csrc/flash_attn/flash_api.cpp b/csrc/flash_attn/flash_api.cpp
-index cd6e6eb..3aeb0cd 100644
+index cd6e6eb..f084491 100644
 --- a/csrc/flash_attn/flash_api.cpp
 +++ b/csrc/flash_attn/flash_api.cpp
-@@ -1041,6 +1041,9 @@ mha_bwd(const Tensor &dout,  // batch_size x seqlen_q x num_heads, x multiple_of
+@@ -1041,6 +1041,10 @@ mha_bwd(const Tensor &dout,  // batch_size x seqlen_q x num_heads, x multiple_of
      params.dq_accum_split_stride = !deterministic ? 0 : dq_accum.stride(0);
      params.do_scale_ptr = fp16acc ? static_cast<const float *>(do_scale.data_ptr()) : nullptr;
      params.fp16acc_s = fp16acc && fp16acc_fwd_mode(seqlen_k) == 2;
-+    // FLASH_ATTN_FP16ACC_DQ=16: dq_accum is read as fp16 (the first half of the fp32 buffer)
++    // dq_accum is read as fp16 (the first half of the fp32 buffer); FLASH_ATTN_FP16ACC_DQ=32 keeps it fp32
 +    const char *dq_env = std::getenv("FLASH_ATTN_FP16ACC_DQ");
-+    params.fp16acc_dq16 = fp16acc && !params.fp16acc_s && dq_env && dq_env[0] == '1' && dq_env[1] == '6';
++    const bool dq32 = dq_env && dq_env[0] == '3' && dq_env[1] == '2';
++    params.fp16acc_dq16 = fp16acc && !params.fp16acc_s && !dq32;
      params.do_in_ptr = fp16acc ? dout_bf16.data_ptr() : nullptr;
  
      auto launch = fp16acc ? &run_mha_bwd_fp16acc : &run_mha_bwd;
@@ -221,76 +222,3 @@ index e218dac..0958be3 100644
  // acc += a16; both are fragments of the same layout
  template <typename Engine0, typename Engine1, typename Layout>
  __forceinline__ __device__ void add_fp16_accum(Tensor<Engine0, Layout> &acc, Tensor<Engine1, Layout> const &a16) {
-diff --git a/flash_attn.egg-info/PKG-INFO b/flash_attn.egg-info/PKG-INFO
-index 1378b2a..62e6943 100644
---- a/flash_attn.egg-info/PKG-INFO
-+++ b/flash_attn.egg-info/PKG-INFO
-@@ -1,6 +1,6 @@
--Metadata-Version: 2.2
-+Metadata-Version: 2.4
- Name: flash_attn
--Version: 2.8.3
-+Version: 2.8.3+sm120.dq16.dev
- Summary: Flash Attention: Fast and Memory-Efficient Exact Attention
- Home-page: https://github.com/Dao-AILab/flash-attention
- Author: Tri Dao
-@@ -8,7 +8,7 @@ Author-email: tri@tridao.me
- Classifier: Programming Language :: Python :: 3
- Classifier: License :: OSI Approved :: BSD License
- Classifier: Operating System :: Unix
--Requires-Python: >=3.9
-+Requires-Python: >=3.10
- Description-Content-Type: text/markdown
- License-File: LICENSE
- License-File: AUTHORS
-@@ -20,6 +20,7 @@ Dynamic: classifier
- Dynamic: description
- Dynamic: description-content-type
- Dynamic: home-page
-+Dynamic: license-file
- Dynamic: requires-dist
- Dynamic: requires-python
- Dynamic: summary
-diff --git a/flash_attn.egg-info/SOURCES.txt b/flash_attn.egg-info/SOURCES.txt
-index 1bc80da..3cffbb0 100644
---- a/flash_attn.egg-info/SOURCES.txt
-+++ b/flash_attn.egg-info/SOURCES.txt
-@@ -2,6 +2,7 @@ AUTHORS
- LICENSE
- MANIFEST.in
- README.md
-+setup.cfg
- setup.py
- csrc/composable_kernel/client_example/01_gemm/gemm.cpp
- csrc/composable_kernel/client_example/02_gemm_add_add_fastgelu/gemm_add_add_fastgelu.cpp
-@@ -6335,12 +6336,14 @@ csrc/cutlass/tools/util/scripts/split_test_cmake.py
- csrc/flash_attn/flash_api.cpp
- csrc/flash_attn/src/alibi.h
- csrc/flash_attn/src/block_info.h
-+csrc/flash_attn/src/cuda_check.h
- csrc/flash_attn/src/dropout.h
- csrc/flash_attn/src/flash.h
- csrc/flash_attn/src/flash_bwd_hdim128_bf16_causal_sm80.cu
- csrc/flash_attn/src/flash_bwd_hdim128_bf16_sm80.cu
- csrc/flash_attn/src/flash_bwd_hdim128_fp16_causal_sm80.cu
- csrc/flash_attn/src/flash_bwd_hdim128_fp16_sm80.cu
-+csrc/flash_attn/src/flash_bwd_hdim128_fp16acc_sm80.cu
- csrc/flash_attn/src/flash_bwd_hdim192_bf16_causal_sm80.cu
- csrc/flash_attn/src/flash_bwd_hdim192_bf16_sm80.cu
- csrc/flash_attn/src/flash_bwd_hdim192_fp16_causal_sm80.cu
-@@ -6368,6 +6371,7 @@ csrc/flash_attn/src/flash_fwd_hdim128_bf16_causal_sm80.cu
- csrc/flash_attn/src/flash_fwd_hdim128_bf16_sm80.cu
- csrc/flash_attn/src/flash_fwd_hdim128_fp16_causal_sm80.cu
- csrc/flash_attn/src/flash_fwd_hdim128_fp16_sm80.cu
-+csrc/flash_attn/src/flash_fwd_hdim128_fp16acc_sm80.cu
- csrc/flash_attn/src/flash_fwd_hdim192_bf16_causal_sm80.cu
- csrc/flash_attn/src/flash_fwd_hdim192_bf16_sm80.cu
- csrc/flash_attn/src/flash_fwd_hdim192_fp16_causal_sm80.cu
-diff --git a/flash_attn.egg-info/top_level.txt b/flash_attn.egg-info/top_level.txt
-index 7f5b146..f96246c 100644
---- a/flash_attn.egg-info/top_level.txt
-+++ b/flash_attn.egg-info/top_level.txt
-@@ -1,2 +1,3 @@
- flash_attn
-+flash_attn_2_cuda
- hopper

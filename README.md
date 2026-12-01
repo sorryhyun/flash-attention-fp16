@@ -23,18 +23,38 @@ CUDA 13, CPython ≥ 3.10. Windows: the `win_amd64` wheel of
 
 ## Error
 
-Distance from fp32 SDPA as a multiple of stock bf16 FA2's, median per σ on captured calls, RTX
-5070 Ti, the wheel's defaults:
+Relative L2 distance from fp32 SDPA, ×10⁻³, on captured calls of real steps (median per σ band; the
+range is over σ 0.1–0.9). Stock is FA2's bf16 backward; ours is the fp16acc backward with the fp16
+`dq_accum`, shift 0.
 
-| | dQ | dK | dV |
-|---|---|---|---|
-| Anima, 48 calls (self and cross; σ 0.1, 0.5, 0.9) | 0.78–1.05x | 0.76–0.92x | 0.74–0.84x |
-| MOSS-Image, 62 self calls of LoRA steps | 0.96–1.00x | 0.89–0.90x | 0.74–0.81x |
+MOSS-Image, 62 self-attention calls of LoRA steps:
+
+| | stock | ours |
+|---|---|---|
+| dQ | 4.73–5.08 | 4.71–5.05 |
+| dK | 2.72–3.12 | 2.43–2.80 |
+| dV | 2.07–2.25 | 1.67–1.69 |
+
+Anima, 24 self-attention calls:
+
+| | stock | ours |
+|---|---|---|
+| dQ | 2.80–3.55 | 2.95–3.58 |
+| dK | 2.32–2.67 | 1.99–2.06 |
+| dV | 2.15–2.31 | 1.70–1.72 |
+
+Anima, 24 cross-attention calls (512 keys):
+
+| | stock | ours |
+|---|---|---|
+| dQ | 2.03–2.22 | 1.72–1.74 |
+| dK | 1.91–2.02 | 1.68–1.79 |
+| dV | 2.02–2.23 | 1.68–1.73 |
 
 The PV forward's O is 0.96–1.00x the bf16 forward's distance on the Anima calls. A MOSS-Image
-LoRA's gradient (252 block linears, six images, σ 0.1, 0.5, 0.9) is 0.992–1.001x the
-fp32-`dq_accum` backward's distance from fp32, where two passes of that backward differ by
-0.985–1.002x. Ranges and inputs where the error grows: [`docs/limits.md`](docs/limits.md).
+LoRA's gradient (252 block linears, six images) is 0.992–1.001x the fp32-`dq_accum` backward's
+distance from fp32, where two passes of that backward differ by 0.985–1.002x. Inputs where the
+error grows: [`docs/limits.md`](docs/limits.md).
 
 ## Speed
 

@@ -26,8 +26,8 @@ Each `cicc` takes about 5 GB: `MAX_JOBS=6` on a 64 GB box.
 
 ## Windows
 
-The Windows wheel adds `patches/windows.patch` (host C++20, `_USE_MATH_DEFINES`, an exported
-`PyInit`) and is built with MSVC 2022 and `DISTUTILS_USE_SDK=1`. Set `VSLANG=1033` on a
+The Windows wheel adds `patches/windows.patch` (host C++20, `_USE_MATH_DEFINES`, `/Zc:preprocessor`
+for CUDA 13.2's CCCL, an exported `PyInit`) and is built with MSVC 2022 and `DISTUTILS_USE_SDK=1`. Set `VSLANG=1033` on a
 non-English Windows and build from a console: torch decodes `cl`'s version banner with the OEM code
 page, which fails on localized output or with no console attached.
 

@@ -18,8 +18,8 @@ uv pip install --no-deps --force-reinstall ./flash_attn-*.whl
 ```
 
 CUDA 13, CPython ≥ 3.10. Windows: the `win_amd64` wheel of
-`v2.8.3-sm120-hdim64-128-fp16acc-fwdpv-f16in-cu132-torch2.12plus` (head dims 64 and 128, fp32
-`dq_accum`).
+`v2.8.3-sm120-hdim64-128-fp16acc-fwdpv-f16in-dq16-cu132-torch2.12plus` (head dims 64 and 128,
+fp16 `dq_accum` and the switches below).
 
 ## Error
 

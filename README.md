@@ -25,58 +25,70 @@ fp16 `dq_accum`; its `all` is one fp16 accumulator and it has no `s_acc`).
 
 ## Error
 
-Relative L2 distance from fp32 SDPA, ×10⁻³, median over captured calls of real steps (σ 0.1–0.9),
-this release on an RTX 5070 Ti. Stock is FA2's bf16 forward and backward.
+Relative L2 distance from fp32 SDPA, ×10⁻³, median over the attention calls of real training steps,
+this release on an RTX 5070 Ti through `flash_attn_f16in_func`. Stock is FA2's bf16 forward and
+backward, ours `FLASH_ATTN_FP16ACC_FWD=all`. The lowest of a row is in bold.
 
-Anima with `FLASH_ATTN_FP16ACC_FWD=all` through `flash_attn_f16in_func`, shift 0, 24 self-attention
-/ 24 cross-attention calls:
+| | | stock | ours | ours\* |
+|---|---|---|---|---|
+| Anima self-attention, 4.2k tokens | dQ | **3.41** | 3.46 | 3.46 |
+| | dK | **2.38** | 2.45 | **2.38** |
+| | dV | 2.17 | 2.08 | **2.06** |
+| | O | **1.68** | 1.73 | 1.73 |
+| Anima cross-attention, 512 keys | dQ | 2.08 | **1.77** | **1.77** |
+| | dK | 1.97 | **1.78** | **1.78** |
+| | dV | 1.91 | **1.71** | **1.71** |
+| | O | 1.79 | **1.77** | **1.77** |
+| MOSS-Image self-attention, 4.3k–4.5k tokens | dQ | **5.14** | 5.27 | 5.27 |
+| | dK | **2.84** | 3.95 | 3.93 |
+| | dV | **2.19** | 2.80 | 2.72 |
+| | O | **1.70** | 1.92 | 1.89 |
 
-| | stock | ours |
-|---|---|---|
-| O | 1.69 / 1.75 | 1.73 / 1.80 |
-| dQ | 3.20 / 2.15 | 3.42 / 1.79 |
-| dK | 2.53 / 1.92 | 2.49 / 1.78 |
-| dV | 2.20 / 2.06 | 2.17 / 1.73 |
+\* ours with `s_acc=0` (QKᵀ on fp32 accumulation) on the blocks with the largest logits: block
+25's self-attention on Anima, blocks 40 and 41 on MOSS-Image.
 
-MOSS-Image on the default forward (QKᵀ on fp32 accumulation), shift -2, 62 self-attention calls of
-LoRA steps:
+Anima: turbo distillation iterations on the 28-block base, every block, 252 self and 252 cross calls
+(σ 0.34–1.0), 140 of each with gradients. MOSS-Image: 62 self calls of LoRA steps (σ 0.17–0.75),
+`FLASH_ATTN_FP16ACC_DQ_SHIFT=-2`.
 
-| | stock | ours |
-|---|---|---|
-| dQ | 4.84 | 4.75 |
-| dK | 2.78 | 2.50 |
-| dV | 2.19 | 1.69 |
+From ours to ours\* the worst call's dK goes from 14.3 to 5.5 on Anima (stock 4.5) and from 30.3 to
+10.8 on MOSS-Image (stock 6.1).
 
-On Anima's self calls the default forward reads 3.27 / 1.99 / 1.70 on dQ / dK / dV: `all` gives
-that margin under stock back for its speed. On MOSS-Image `all` is 1.39x stock on dK by median
-and 4 to 7x in the last two blocks, whose logits are large; `s_acc=0` keeps a block on the default
-([`docs/limits.md`](docs/limits.md), [`reports/qk_halves.md`](reports/qk_halves.md)). A MOSS-Image
-LoRA's gradient (252 block linears, six images) on the default forward is 0.992–1.001x the
-fp32-`dq_accum` backward's distance from fp32, where two passes of that backward differ by
-0.985–1.002x.
+Two more settings on the same calls, dQ / dK / dV / O:
+
+- the default switches, QKᵀ on fp32 accumulation in every block: 3.30 / 1.95 / 1.69 / 1.66 on
+  Anima's self-attention, 4.75 / 2.50 / 1.69 / 1.67 on MOSS-Image;
+- MOSS-Image with blocks 25–41 on `s_acc=0`: 4.97 / 3.24 / 2.17 / 1.68. Of the 32 ms `all` takes
+  off a 947 ms LoRA step this keeps 8, and blocks 40 and 41 alone keep 28.
+
+Which blocks, and why: [`docs/limits.md`](docs/limits.md),
+[`reports/qk_halves.md`](reports/qk_halves.md). A MOSS-Image LoRA's gradient (252 block linears,
+six images) on the default forward is 0.992–1.001x the fp32-`dq_accum` backward's distance from
+fp32, where two passes of that backward differ by 0.985–1.002x.
 
 ## Speed
 
-ms per call, RTX 5070 Ti, random bf16 input, 16 heads of 128, Anima's shapes at a 1024² image.
-Stock is upstream FlashAttention 2.8.3 (mjun0812's cu132 / torch 2.14 wheel). Ours is this wheel
-with `FLASH_ATTN_FP16ACC_FWD=all`: `flash_attn_func` on bf16 input with its casts included, and
-`flash_attn_f16in_func` on fp16 input, where a compiled step fuses the casts into the producer.
+ms per call, RTX 5070 Ti, random input, heads of 128. Stock is upstream FlashAttention 2.8.3
+(mjun0812's cu132 / torch 2.14 wheel) on bf16 input. Ours is this wheel with
+`FLASH_ATTN_FP16ACC_FWD=all` through `flash_attn_f16in_func`.
 
-Self-attention, 4,096 tokens:
+| | | stock | ours | | ours\* | |
+|---|---|---|---|---|---|---|
+| Anima self-attention, 16 heads, 4,096 tokens | fwd | 1.607 | 0.949 | 1.69x | 0.956 | 1.68x |
+| | fwd+bwd | 5.421 | 3.636 | 1.49x | 3.649 | 1.49x |
+| Anima cross-attention, 4,096 queries on 512 keys | fwd | 0.219 | 0.120 | 1.83x | 0.120 | 1.83x |
+| | fwd+bwd | 0.816 | 0.615 | 1.33x | 0.615 | 1.33x |
+| MOSS-Image t2i, 24 heads, 4,600 tokens | fwd | 2.846 | 1.760 | 1.62x | 1.777 | 1.60x |
+| | fwd+bwd | 9.918 | 6.589 | 1.51x | 6.630 | 1.50x |
+| MOSS-Image i2i, 24 heads, 8,192 tokens | fwd | 8.644 | 5.212 | 1.66x | 5.265 | 1.64x |
+| | fwd+bwd | 30.361 | 20.089 | 1.51x | 20.207 | 1.50x |
 
-| | stock | ours | | fp16 input | |
-|---|---|---|---|---|---|
-| fwd | 1.607 | 1.068 | 1.50x | 0.949 | 1.69x |
-| fwd+bwd | 5.421 | 3.800 | 1.43x | 3.636 | 1.49x |
+\* the blocks of Error's ours\* on `s_acc=0`, as the mean call over the model's blocks. A call on
+`s_acc=0` takes 1.149 / 4.013 ms on Anima's self shape, 2.120 / 7.449 at MOSS-Image's 4,600
+tokens and 6.323 / 22.560 at 8,192; no cross-attention call is on it.
 
-Cross-attention, 4,096 queries on 512 keys (on bf16 input the forward stays bf16 under 1024 keys):
-
-| | stock | ours | | fp16 input | |
-|---|---|---|---|---|---|
-| fwd | 0.219 | 0.197 | 1.11x | 0.120 | 1.83x |
-| fwd+bwd | 0.816 | 0.750 | 1.09x | 0.615 | 1.33x |
-
-MOSS-Image's shapes on the default switches: [`docs/notes.md`](docs/notes.md).
+`flash_attn_func` on bf16 input, the default switches and compiled training steps:
+[`docs/notes.md`](docs/notes.md).
 
 ## Switches
 

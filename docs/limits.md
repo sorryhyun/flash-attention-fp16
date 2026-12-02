@@ -17,10 +17,12 @@ QK-norm. Other models can fall outside them.
   Anima's sums stay 213x under on its capture. A shift under 0 costs Anima's dK in its early blocks
   ([`reports/dq16.md`](../reports/dq16.md), section 5).
 - **QKᵀ's size under `all`.** Each fp16 accumulator rounds a partial sum of q·k over 64 head dims,
-  so the error follows the raw logit. On Anima the attention-weighted |q·k| is about 60 and `all`
-  reads stock's error. On MOSS-Image it grows from 44 in block 0 to 535 in block 40 and 3734 in
-  block 41, and `all` reads 6.7x and 4.0x stock on dK there (1.4–1.9x in blocks 25–39). `s_acc=0`
-  on such a block keeps it on fp32 accumulation ([`reports/qk_halves.md`](../reports/qk_halves.md)).
+  so the error follows the raw logit. On Anima's 28-block base the largest |q·k| of a block's
+  self-attention is about 350 or less and `all` reads stock's error, except in block 25: 2,451
+  there, and dK at 2.2–7.4x stock. On MOSS-Image the attention-weighted |q·k| grows from 44 in
+  block 0 to 535 in block 40 and 3734 in block 41, and `all` reads 6.7x and 4.0x stock on dK there
+  (1.4–1.9x in blocks 25–39). `s_acc=0` on such a block keeps it on fp32 accumulation
+  ([`reports/qk_halves.md`](../reports/qk_halves.md)).
 - **dO scale per (batch, head).** dO is divided by its max over each (batch, head). One outlier row
   pushes the others toward underflow. A per-row scale cannot be undone in dK and dV, which sum over
   rows.

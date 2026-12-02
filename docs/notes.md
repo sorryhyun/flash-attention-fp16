@@ -22,15 +22,46 @@ Compiled training steps:
 | fp16 input | forward + backward 964.0 → 944.2 ms | step 392 → 380 ms |
 | fp16 `dq_accum` | backward 654.1 → 645.4 ms | backward 242.8 → 237.0 ms |
 | `all` (QKᵀ in two fp16 accumulators) | step 969 ms, 30.6 ± 1.2 under it | step 393.2 → 376.6 ms |
+| `all`, MOSS-Image's blocks 40 and 41 on `s_acc=0` | step 947 ms, 28.0 ± 3.5 under it | |
+| `all`, MOSS-Image's blocks 25–41 on `s_acc=0` | 7.9 ± 3.5 under it | |
 
 The same Anima step on upstream FlashAttention 2.8.3, in its own process: 443.5 ms.
 
+The two `s_acc` rows are one run on the released wheel, the settings alternated step by step, in
+which `all` on every block read 31.7 ± 3.5 under the default.
+
 A MOSS-Image 1024² render (int8 base, 50 steps, CFG 3) went from 10.6–10.9 s to 10.3 s with the PV
-forward. The README's stock-against-ours tables come from `fa2_readme_speed.py` in the private
-research checkout (two jobs per wheel alternated, medians within 0.02 ms of each other): Anima's
-shapes with `all` on 2026-12-02, and MOSS-Image's below on 2026-12-01, the dq16 release with every
-switch at its default (stock is upstream FlashAttention 2.8.3, ours `flash_attn_func` on random bf16
-input with its casts, 24 heads of 128, self-attention).
+forward.
+
+The README's speed table comes from `fa2_readme_speed.py` in the private research checkout
+(2026-12-02): one wheel a process, the wheels alternated across jobs, stock upstream FlashAttention
+2.8.3 on random bf16 input, ours this release with `all` through `flash_attn_f16in_func` on fp16
+input. Anima's shapes: two jobs a wheel, medians within 0.005 ms. MOSS-Image's: three jobs of stock
+and four of ours, the median job; the jobs of one wheel are within 0.22 ms at 4,600 tokens and 0.8 ms
+at 8,192, but for one job of ours 1.3 ms up on the 8,192-token forward + backward.
+
+The table's ours\* column is computed from two measured calls: the mean over a model's blocks with
+the pinned ones at the time of a call on `s_acc=0` (two more jobs of ours with the switch at its
+default, fp16 input: 1.149 / 4.013 ms forward / forward + backward on Anima's self shape, 2.120 /
+7.449 at MOSS-Image's 4,600 tokens, 6.323 / 22.560 at 8,192). Anima's self-attention: 27 blocks on
+`all` and block 25 pinned. MOSS-Image: 40 on `all`, blocks 40 and 41 pinned.
+
+The same wheel and switch through `flash_attn_func` on bf16 input, its casts included (under 1024
+keys the forward stays bf16):
+
+| | stock | ours | |
+|---|---|---|---|
+| Anima self, 4,096 tokens, fwd | 1.607 | 1.068 | 1.50x |
+| fwd+bwd | 5.421 | 3.800 | 1.43x |
+| Anima cross, 512 keys, fwd | 0.219 | 0.197 | 1.11x |
+| fwd+bwd | 0.816 | 0.750 | 1.09x |
+| MOSS-Image t2i, 4,600 tokens, fwd | 2.846 | 1.971 | 1.44x |
+| fwd+bwd | 9.918 | 6.834 | 1.45x |
+| MOSS-Image i2i, 8,192 tokens, fwd | 8.644 | 5.598 | 1.54x |
+| fwd+bwd | 30.361 | 20.488 | 1.48x |
+
+MOSS-Image's shapes on the dq16 release with every switch at its default (2026-12-01; QKᵀ on fp32
+accumulation, `flash_attn_func` on bf16 input with its casts):
 
 | | stock | ours | |
 |---|---|---|---|

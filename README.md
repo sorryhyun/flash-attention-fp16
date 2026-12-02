@@ -58,8 +58,9 @@ Two more settings on the same calls, dQ / dK / dV / O:
 
 - the default switches, QKᵀ on fp32 accumulation in every block: 3.30 / 1.95 / 1.69 / 1.66 on
   Anima's self-attention, 4.75 / 2.50 / 1.69 / 1.67 on MOSS-Image;
-- MOSS-Image with blocks 25–41 on `s_acc=0`: 4.97 / 3.24 / 2.17 / 1.68. Of the 32 ms `all` takes
-  off a 947 ms LoRA step this keeps 8, and blocks 40 and 41 alone keep 28.
+- MOSS-Image with blocks 25–41 on `s_acc=0`: 4.97 / 3.24 / 2.17 / 1.68. A compiled LoRA step runs
+  939–947 ms on the default, 907–915 with `all` and 910 with ours\*; each block on `s_acc=0` gives
+  back about 0.7 ms.
 
 Which blocks, and why: [`docs/limits.md`](docs/limits.md),
 [`reports/qk_halves.md`](reports/qk_halves.md). A MOSS-Image LoRA's gradient (252 block linears,

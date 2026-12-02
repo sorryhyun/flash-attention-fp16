@@ -178,6 +178,20 @@ the step time on the token count, its square and the settings, ms ± standard er
 The pattern's second half against its first, in the same fit: −1.8 ± 2.5 on the step. Non-finite
 losses: 0.
 
+In that run a pinned block ran on a graph compiled at the second step, beside its first step's.
+Read again with the order of the graphs turned (the setting carried by the model, `s_acc` per
+block):
+
+- blocks 40 and 41 pinned as each block's first graph, against the default on second graphs:
+  40.6 ± 1.1 ms shorter;
+- `all` against the default on one graph: 28.8 ± 0.9;
+- blocks 40 and 41 pinned on second graphs in all 42 blocks, against `all` on first graphs: the
+  backward 14.7 ± 0.7 ms longer, the forward level.
+
+Median steps on first graphs: the default 939–947 ms over four runs, `all` 907–915 over three, blocks
+40 and 41 pinned 910. A compiled call with `s_acc=1` under the default variable gives the O, dK and dV
+of the variable on `all` and its time (5.88 against 5.87 ms forward + backward; the default 6.50).
+
 ### Calls of MOSS-Image's shapes
 
 `all` on fp16 input against upstream FlashAttention 2.8.3 on bf16 input, ms per call, random
@@ -194,8 +208,9 @@ Anima's self shape (16 heads, 4,096 tokens) 1.149 and 4.013, against 0.949 and 3
 - On MOSS-Image the two pins trade differently. Blocks 40 and 41 hold the calls at 4 to 7x and
   pinning them keeps nearly all of `all`'s step gain, but the median call stays at `all`'s error,
   1.4x stock on dK. Pinning from block 25 brings the medians to stock's on dQ, dV and O and to
-  1.1x on dK, and keeps a quarter of the gain.
-- The step did not follow the forecast of a gain in proportion to the blocks on `all`: 25 of 42
-  blocks kept 8 of 32 ms. Why the first 25 blocks give less than their share was not looked into.
+  1.1x on dK; by the kernel times it gives back about 12 ms of the 29.
+- The first table of pinned steps understates them: its pinned blocks ran on second graphs, which
+  are slower in the backward by about 0.35 ms a block. Why a second graph is slower was not looked
+  into. Settings alternated in one process are comparable on one graph only.
 - The default stays the setting with the lowest error on both models; `all` buys time with the
   margin the default has under stock.

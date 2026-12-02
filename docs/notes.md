@@ -22,13 +22,14 @@ Compiled training steps:
 | fp16 input | forward + backward 964.0 → 944.2 ms | step 392 → 380 ms |
 | fp16 `dq_accum` | backward 654.1 → 645.4 ms | backward 242.8 → 237.0 ms |
 | `all` (QKᵀ in two fp16 accumulators) | step 969 ms, 30.6 ± 1.2 under it | step 393.2 → 376.6 ms |
-| `all`, MOSS-Image's blocks 40 and 41 on `s_acc=0` | step 947 ms, 28.0 ± 3.5 under it | |
-| `all`, MOSS-Image's blocks 25–41 on `s_acc=0` | 7.9 ± 3.5 under it | |
+| `all`, MOSS-Image's blocks 40 and 41 on `s_acc=0` | step 910 ms, against 939–947 on the default and 907–915 with `all` | |
 
 The same Anima step on upstream FlashAttention 2.8.3, in its own process: 443.5 ms.
 
-The two `s_acc` rows are one run on the released wheel, the settings alternated step by step, in
-which `all` on every block read 31.7 ± 3.5 under the default.
+The `s_acc` row is the median step with the setting as each block's only compiled graph, beside
+the medians of the other two over four and three runs. Settings alternated in one process compare only on one
+graph: a block's second compiled graph ran its backward about 0.35 ms slower, and a first read of
+the pinned settings (28.0 and 7.9 ms under the default for blocks 40–41 and 25–41) carried that.
 
 A MOSS-Image 1024² render (int8 base, 50 steps, CFG 3) went from 10.6–10.9 s to 10.3 s with the PV
 forward.

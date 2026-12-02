@@ -1,6 +1,7 @@
 """Runs an unpacked wheel on an sm_120 card: head dims 64, 72 (the 96 kernel), 128 and 256 give
 finite gradients, 72 and 256 (causal, GQA, varlen) match SDPA, the fp16acc forward is on by default
-above 1024 keys, the fp16 dQ accumulator is the default and its two switches take, 160 raises.
+above 1024 keys, the fp16 dQ accumulator is the default and its two switches take, `s_acc` picks S's
+forward per call, 160 raises.
 
     python smoke.py <folder the wheel was unpacked to>
 """
@@ -137,6 +138,32 @@ for flag in (None, "all"):
     distance = ((long - outs["0"][0]).norm() / outs["0"][0].norm()).item()
     print(f"forward {flag or 'pv (default)'}: {distance:.4f} from bf16")
     assert distance < 0.01
+
+# s_acc: S's accumulation per call of flash_attn_f16in_func, over FLASH_ATTN_FP16ACC_FWD
+from flash_attn import flash_attn_f16in_func  # noqa: E402
+
+torch.manual_seed(0)
+q, k, v = (torch.randn(1, 2048, 24, 128, device="cuda", dtype=torch.float16) for _ in range(3))
+by_env = {}
+for flag in ("pv", "all"):
+    os.environ["FLASH_ATTN_FP16ACC_FWD"] = flag
+    by_env[flag] = flash_attn_f16in_func(q, k, v)
+assert not torch.equal(by_env["pv"], by_env["all"]), "all took pv's forward"
+for flag, other, s_acc in (("pv", "all", 0), ("all", "pv", 1)):
+    os.environ["FLASH_ATTN_FP16ACC_FWD"] = other
+    assert torch.equal(flash_attn_f16in_func(q, k, v, s_acc=s_acc), by_env[flag]), (
+        f"s_acc={s_acc} did not take {flag}'s forward"
+    )
+os.environ.pop("FLASH_ATTN_FP16ACC_FWD")
+leaves = [t.float().requires_grad_() for t in (q, k, v)]
+flash_attn_f16in_func(*leaves, s_acc=1).float().square().sum().backward()
+assert all(t.grad.isfinite().all() for t in leaves), "non-finite gradient under s_acc=1"
+try:
+    flash_attn_f16in_func(q, k, v, s_acc=2)
+except RuntimeError as e:
+    print(f"s_acc picks S's forward per call; s_acc=2 raises: {e}")
+else:
+    raise AssertionError("s_acc=2 ran")
 
 try:
     grads(16, 160)

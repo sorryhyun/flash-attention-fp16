@@ -21,6 +21,8 @@ python smoke.py <folder the wheel was unpacked to>
 | `hdim256.patch` | head dim 256 (OvisOCR3's LM full-attention layers), stock kernels: forward 64×64 and the sm86 / 89 backward (99 KB smem, no dropout) |
 | `dq16.patch` | the fp16 `dq_accum` |
 | `dq16_shift.patch` | dq16's second instantiation with dS times 2^-2 |
+| `qk_halves.patch` | under `FLASH_ATTN_FP16ACC_FWD=all`, S = QKᵀ in two fp16 accumulators, one per half of the head dim, summed in fp32, forward and backward; `all` takes dq16 at both shifts |
+| `s_acc.patch` | `flash_attn_f16in_func(..., s_acc=)`: S's accumulation per call, a trailing `int s_acc=-1` on the `fwd` and `bwd` schemas |
 
 Each `cicc` takes about 5 GB: `MAX_JOBS=6` on a 64 GB box.
 
@@ -38,7 +40,8 @@ A persistent tree whose first commit is the shipped build, so the new patch is i
 ```bash
 HERE=$PWD; W=/path/to/work; PY=/path/to/.venv/bin/python
 tar -xzf flash_attn-2.8.3.tar.gz -C $W && cd $W/flash_attn-2.8.3     # the sdist build.sh downloads
-for p in sm120 fp16acc hdim64 fwd_fp16acc stable_abi f16in hdim96 hdim256 dq16 dq16_shift; do
+for p in sm120 fp16acc hdim64 fwd_fp16acc stable_abi f16in hdim96 hdim256 dq16 dq16_shift \
+    qk_halves s_acc; do
   patch -p1 -s < $HERE/patches/$p.patch; done
 git init -q . && git add -A && git commit -qm "shipped patches"
 # edit csrc/flash_attn/, then:

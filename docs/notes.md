@@ -21,10 +21,26 @@ Compiled training steps:
 | fp16acc backward | step 1071–1082 → 1022 ms | |
 | fp16 input | forward + backward 964.0 → 944.2 ms | step 392 → 380 ms |
 | fp16 `dq_accum` | backward 654.1 → 645.4 ms | backward 242.8 → 237.0 ms |
+| `all` (QKᵀ in two fp16 accumulators) | step 969 ms, 30.6 ± 1.2 under it | step 393.2 → 376.6 ms |
+
+The same Anima step on upstream FlashAttention 2.8.3, in its own process: 443.5 ms.
 
 A MOSS-Image 1024² render (int8 base, 50 steps, CFG 3) went from 10.6–10.9 s to 10.3 s with the PV
 forward. The README's stock-against-ours tables come from `fa2_readme_speed.py` in the private
-research checkout (2026-12-01, two jobs per wheel alternated, medians within 0.02 ms of each other).
+research checkout (two jobs per wheel alternated, medians within 0.02 ms of each other): Anima's
+shapes with `all` on 2026-12-02, and MOSS-Image's below on 2026-12-01, the dq16 release with every
+switch at its default (stock is upstream FlashAttention 2.8.3, ours `flash_attn_func` on random bf16
+input with its casts, 24 heads of 128, self-attention).
+
+| | stock | ours | |
+|---|---|---|---|
+| MOSS-Image t2i, 4,600 tokens, fwd | 2.925 | 2.404 | 1.22x |
+| fwd+bwd | 10.173 | 7.903 | 1.29x |
+| MOSS-Image i2i, 8,192 tokens, fwd | 8.850 | 6.913 | 1.28x |
+| fwd+bwd | 31.168 | 23.570 | 1.32x |
+
+`flash_attn_f16in_func` on fp16 input: 2.19 and 7.66 ms at 4,600 tokens, 6.51 and 23.15 ms at
+8,192.
 
 ## The fp16acc backward under ncu
 

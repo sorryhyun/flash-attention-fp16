@@ -1,0 +1,210 @@
+diff --git a/csrc/flash_attn/flash_api.cpp b/csrc/flash_attn/flash_api.cpp
+index b55defd..1a60bf4 100644
+--- a/csrc/flash_attn/flash_api.cpp
++++ b/csrc/flash_attn/flash_api.cpp
+@@ -310,12 +310,17 @@ void run_mha_fwd_fp16acc(Flash_fwd_params &params, cudaStream_t stream, bool fp1
+ // it, so its S is the forward's. On bf16 input the forward stays bf16 under 1024 keys: there the
+ // fp16 casts of Q, K and V cost more than the kernel saves (0.98x at 768 keys, 1.03x at 1024).
+ // fp16 input has no casts and no bf16 forward, so it takes the fp16 forward at any key count.
+-static int fp16acc_fwd_mode(const int seqlen_k, const bool fp16_in) {
++// s_acc (the call's own argument, -1 = unset): on a call that takes the fp16 forward it replaces
++// the environment's choice of S's accumulation, 0 = fp32 ("pv"), 1 = fp16 ("all"). The backward
++// is given the same value and so reads S as its forward did.
++static int fp16acc_fwd_mode(const int seqlen_k, const bool fp16_in, const int s_acc) {
++    STD_TORCH_CHECK(s_acc >= -1 && s_acc <= 1, "s_acc takes -1 (unset), 0 or 1");
+     if (!fp16_in && seqlen_k < 1024) { return 0; }
+     const char *env = std::getenv("FLASH_ATTN_FP16ACC_FWD");
+-    if (env == nullptr || env[0] == '\0') { return 1; }
+-    if (env[0] == '0') { return fp16_in ? 1 : 0; }
+-    return env[0] == 'a' ? 2 : 1;
++    int mode = 1;
++    if (env != nullptr && env[0] == '0') { mode = fp16_in ? 1 : 0; }
++    else if (env != nullptr && env[0] == 'a') { mode = 2; }
++    return mode > 0 && s_acc >= 0 ? s_acc + 1 : mode;
+ }
+ 
+ void run_mha_fwd(Flash_fwd_params &params, cudaStream_t stream, bool force_split_kernel=false) {
+@@ -437,7 +442,8 @@ mha_fwd(Tensor &q,         // batch_size x seqlen_q x num_heads x round_multiple
+         int window_size_left,
+         int window_size_right,
+         const float softcap,
+-        const bool return_softmax) {
++        const bool return_softmax,
++        const int s_acc) {
+     STD_TORCH_CHECK(p_dropout == 0.f, "this FlashAttention build does not support dropout");
+ 
+     // Otherwise the kernel will be launched from cuda:0 device
+@@ -538,7 +544,7 @@ mha_fwd(Tensor &q,         // batch_size x seqlen_q x num_heads x round_multiple
+         && !return_softmax && !seqlenq_ngroups_swapped;
+     STD_TORCH_CHECK(!fp16_in || fp16acc_fwd_shape,
+                     "fp16 q, k, v with a bf16 out is the fp16acc forward's input; this call cannot take it");
+-    const int fwd_mode = fp16acc_fwd_mode(seqlen_k, fp16_in);
++    const int fwd_mode = fp16acc_fwd_mode(seqlen_k, fp16_in, s_acc);
+     const bool fp16acc_fwd = fwd_mode > 0 && (q_dtype == ScalarType::BFloat16 || fp16_in)
+         && fp16acc_fwd_shape;
+     Tensor q_in = q, k_in = k, v_in = v;
+@@ -862,7 +868,8 @@ mha_bwd(const Tensor &dout,  // batch_size x seqlen_q x num_heads, x multiple_of
+         int window_size_right,
+         const float softcap,
+         const bool deterministic,
+-        std::optional<Tensor> &rng_state) {
++        std::optional<Tensor> &rng_state,
++        const int s_acc) {
+     STD_TORCH_CHECK(p_dropout == 0.f, "this FlashAttention build does not support dropout");
+ 
+     #ifdef FLASHATTENTION_DISABLE_BACKWARD
+@@ -1041,7 +1048,7 @@ mha_bwd(const Tensor &dout,  // batch_size x seqlen_q x num_heads, x multiple_of
+                      /*unpadded_lse*/false);
+     params.dq_accum_split_stride = !deterministic ? 0 : dq_accum.stride(0);
+     params.do_scale_ptr = fp16acc ? static_cast<const float *>(do_scale.data_ptr()) : nullptr;
+-    params.fp16acc_s = fp16acc && fp16acc_fwd_mode(seqlen_k, fp16_in) == 2;
++    params.fp16acc_s = fp16acc && fp16acc_fwd_mode(seqlen_k, fp16_in, s_acc) == 2;
+     // dq_accum is read as fp16 (the first half of the fp32 buffer); FLASH_ATTN_FP16ACC_DQ=32 keeps it fp32
+     const char *dq_env = std::getenv("FLASH_ATTN_FP16ACC_DQ");
+     const bool dq32 = dq_env && dq_env[0] == '3' && dq_env[1] == '2';
+@@ -1594,9 +1601,10 @@ void boxed_mha_fwd(StableIValue* stack, uint64_t /*num_args*/, uint64_t /*num_ou
+     const auto window_size_right = to<int64_t>(stack[9]);
+     const auto softcap = to<double>(stack[10]);
+     const auto return_softmax = to<bool>(stack[11]);
++    const auto s_acc = to<int64_t>(stack[13]);
+     put_outputs(stack, FLASH_NAMESPACE::mha_fwd(
+         q, k, v, out, alibi_slopes, p_dropout, softmax_scale, is_causal,
+-        window_size_left, window_size_right, softcap, return_softmax));
++        window_size_left, window_size_right, softcap, return_softmax, s_acc));
+ }
+ 
+ void boxed_mha_varlen_fwd(StableIValue* stack, uint64_t /*num_args*/, uint64_t /*num_outputs*/) {
+@@ -1645,9 +1653,10 @@ void boxed_mha_bwd(StableIValue* stack, uint64_t /*num_args*/, uint64_t /*num_ou
+     const auto softcap = to<double>(stack[15]);
+     const auto deterministic = to<bool>(stack[16]);
+     auto rng_state = to<OptTensor>(stack[18]);
++    const auto s_acc = to<int64_t>(stack[19]);
+     put_outputs(stack, FLASH_NAMESPACE::mha_bwd(
+         dout, q, k, v, out, softmax_lse, dq, dk, dv, alibi_slopes, p_dropout, softmax_scale,
+-        is_causal, window_size_left, window_size_right, softcap, deterministic, rng_state));
++        is_causal, window_size_left, window_size_right, softcap, deterministic, rng_state, s_acc));
+ }
+ 
+ void boxed_mha_varlen_bwd(StableIValue* stack, uint64_t /*num_args*/, uint64_t /*num_outputs*/) {
+@@ -1715,8 +1724,8 @@ void boxed_mha_fwd_kvcache(StableIValue* stack, uint64_t /*num_args*/, uint64_t
+ STABLE_TORCH_LIBRARY(flash_attn_2, m) {
+     m.def("fwd(Tensor q, Tensor k, Tensor v, Tensor(out!)? out, Tensor? alibi_slopes, "
+           "float p_dropout, float softmax_scale, bool is_causal, int window_size_left, "
+-          "int window_size_right, float softcap, bool return_softmax, Tensor? gen) "
+-          "-> (Tensor(out!), Tensor, Tensor, Tensor)");
++          "int window_size_right, float softcap, bool return_softmax, Tensor? gen, "
++          "int s_acc=-1) -> (Tensor(out!), Tensor, Tensor, Tensor)");
+     m.def("varlen_fwd(Tensor q, Tensor k, Tensor v, Tensor(out!)? out, Tensor cu_seqlens_q, "
+           "Tensor cu_seqlens_k, Tensor? seqused_k, Tensor? leftpad_k, Tensor? block_table, "
+           "Tensor? alibi_slopes, int max_seqlen_q, int max_seqlen_k, float p_dropout, "
+@@ -1727,7 +1736,7 @@ STABLE_TORCH_LIBRARY(flash_attn_2, m) {
+           "Tensor(dq!)? dq, Tensor(dk!)? dk, Tensor(dv!)? dv, Tensor? alibi_slopes, "
+           "float p_dropout, float softmax_scale, bool is_causal, int window_size_left, "
+           "int window_size_right, float softcap, bool deterministic, Tensor? gen, "
+-          "Tensor? rng_state) -> (Tensor(dq!), Tensor(dk!), Tensor(dv!), Tensor)");
++          "Tensor? rng_state, int s_acc=-1) -> (Tensor(dq!), Tensor(dk!), Tensor(dv!), Tensor)");
+     m.def("varlen_bwd(Tensor dout, Tensor q, Tensor k, Tensor v, Tensor out, "
+           "Tensor softmax_lse, Tensor(dq!)? dq, Tensor(dk!)? dk, Tensor(dv!)? dv, "
+           "Tensor cu_seqlens_q, Tensor cu_seqlens_k, Tensor? alibi_slopes, int max_seqlen_q, "
+diff --git a/flash_attn/flash_attn_interface.py b/flash_attn/flash_attn_interface.py
+index 57f95fc..257e090 100644
+--- a/flash_attn/flash_attn_interface.py
++++ b/flash_attn/flash_attn_interface.py
+@@ -256,6 +256,7 @@ def _flash_attn_backward(
+     alibi_slopes: Optional[torch.Tensor],
+     deterministic: bool,
+     rng_state: Optional[torch.Tensor] = None,
++    s_acc: int = -1,
+ ) -> torch.Tensor:
+     # dq, dk, dv are allocated by us so they should already be contiguous
+     dout, q, k, v, out = [maybe_contiguous(x) for x in (dout, q, k, v, out)]
+@@ -284,6 +285,7 @@ def _flash_attn_backward(
+         deterministic,
+         None,
+         rng_state,
++        s_acc,
+     )
+     return softmax_d
+ 
+@@ -308,6 +310,7 @@ def _flash_attn_backward_fake(
+     alibi_slopes: Optional[torch.Tensor],
+     deterministic: bool,
+     rng_state: Optional[torch.Tensor] = None,
++    s_acc: int = -1,
+ ) -> torch.Tensor:
+     dout, q, k, v, out = [maybe_contiguous(x) for x in (dout, q, k, v, out)]
+     if dq is None:
+@@ -1613,19 +1616,19 @@ def flash_attn_with_kvcache(
+ # the backward reads: torch's activation-budget partitioner prices a node at the sum of its outputs.
+ @_torch_custom_op_wrapper("flash_attn::_flash_attn_forward_f16in", mutates_args=(), device_types="cuda")
+ def _flash_attn_forward_f16in(
+-    q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, softmax_scale: float
++    q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, softmax_scale: float, s_acc: int = -1
+ ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+     q, k, v = [maybe_contiguous(x) for x in (q, k, v)]
+     out = torch.empty_like(q, dtype=torch.bfloat16)
+     out, softmax_lse, _, rng_state = flash_attn_gpu.fwd(
+-        q, k, v, out, None, 0.0, softmax_scale, False, -1, -1, 0.0, False, None
++        q, k, v, out, None, 0.0, softmax_scale, False, -1, -1, 0.0, False, None, s_acc
+     )
+     return out, softmax_lse, rng_state
+ 
+ 
+ @_torch_register_fake_wrapper("flash_attn::_flash_attn_forward_f16in")
+ def _flash_attn_forward_f16in_fake(
+-    q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, softmax_scale: float
++    q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, softmax_scale: float, s_acc: int = -1
+ ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+     batch_size, seqlen_q, num_heads, _ = q.shape
+     out = torch.empty_like(q, dtype=torch.bfloat16)
+@@ -1642,12 +1645,15 @@ else:
+ 
+ class FlashAttnF16inFunc(torch.autograd.Function):
+     @staticmethod
+-    def forward(ctx, q, k, v, softmax_scale):
++    def forward(ctx, q, k, v, softmax_scale, s_acc):
+         # Under torch.compile this forward is traced, so the casts fuse into whatever made q, k, v.
+         q16, k16, v16 = (x.to(torch.float16) for x in (q, k, v))
+-        out, softmax_lse, rng_state = _wrapped_flash_attn_forward_f16in(q16, k16, v16, softmax_scale)
++        out, softmax_lse, rng_state = _wrapped_flash_attn_forward_f16in(
++            q16, k16, v16, softmax_scale, s_acc
++        )
+         ctx.save_for_backward(q16, k16, v16, out, softmax_lse, rng_state)
+         ctx.softmax_scale = softmax_scale
++        ctx.s_acc = s_acc
+         return out
+ 
+     @staticmethod
+@@ -1657,8 +1663,9 @@ class FlashAttnF16inFunc(torch.autograd.Function):
+         _wrapped_flash_attn_backward(
+             dout, q16, k16, v16, out, softmax_lse, dq, dk, dv,
+             0.0, ctx.softmax_scale, False, -1, -1, 0.0, None, False, rng_state=rng_state,
++            s_acc=ctx.s_acc,
+         )
+-        return dq, dk, dv, None
++        return dq, dk, dv, None, None
+ 
+ 
+ # Read once at import, so a compiled caller does not trace an environment lookup.
+@@ -1677,14 +1684,18 @@ def flash_attn_f16in_takes(q, k, v):
+     )
+ 
+ 
+-def flash_attn_f16in_func(q, k, v, softmax_scale=None):
++def flash_attn_f16in_func(q, k, v, softmax_scale=None, s_acc=None):
+     """Non-causal attention without dropout on (batch, seqlen, nheads, 128) q, k, v of any float
+     dtype: they are cast to fp16 here (fused into their producer under torch.compile), and the
+     fp16-accumulate forward and backward take those copies without casting again. Returns bf16;
+     gradients come back in bf16 (autograd casts them to the inputs' dtype). Calls that
+-    flash_attn_f16in_takes refuses go to flash_attn_func."""
++    flash_attn_f16in_takes refuses go to flash_attn_func.
++
++    s_acc: this call's accumulation of S = QK^T, in its forward and its backward, in place of
++    FLASH_ATTN_FP16ACC_FWD's: 0 = fp32 ("pv"), 1 = fp16 ("all"); None = the environment's. A
++    constant of the caller's graph under torch.compile."""
+     if softmax_scale is None:
+         softmax_scale = q.shape[-1] ** (-0.5)
+     if not flash_attn_f16in_takes(q, k, v):
+         return flash_attn_func(q, k, v, softmax_scale=softmax_scale)
+-    return FlashAttnF16inFunc.apply(q, k, v, softmax_scale)
++    return FlashAttnF16inFunc.apply(q, k, v, softmax_scale, -1 if s_acc is None else int(s_acc))

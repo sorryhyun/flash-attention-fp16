@@ -1,0 +1,214 @@
+diff --git a/csrc/flash_attn/flash_api.cpp b/csrc/flash_attn/flash_api.cpp
+index 9e7fecd..b55defd 100644
+--- a/csrc/flash_attn/flash_api.cpp
++++ b/csrc/flash_attn/flash_api.cpp
+@@ -305,13 +305,16 @@ void set_params_dgrad(Flash_bwd_params &params,
+ void run_mha_fwd_fp16acc(Flash_fwd_params &params, cudaStream_t stream, bool fp16acc_s);
+ 
+ // FLASH_ATTN_FP16ACC_FWD: unset or "pv" = PV in fp16 accumulation, "0" = the bf16 forward,
+-// "all" = PV and S, with the backward's S too. Under 1024 keys the forward stays bf16: there the
++// "all" = PV and S (QK^T in two fp16 accumulators, one per half of the head dim), with the
++// backward's S too. Returns 0 (bf16 forward), 1 (pv) or 2 (all); the backward reads S's mode from
++// it, so its S is the forward's. On bf16 input the forward stays bf16 under 1024 keys: there the
+ // fp16 casts of Q, K and V cost more than the kernel saves (0.98x at 768 keys, 1.03x at 1024).
+-static int fp16acc_fwd_mode(const int seqlen_k) {
+-    if (seqlen_k < 1024) { return 0; }
++// fp16 input has no casts and no bf16 forward, so it takes the fp16 forward at any key count.
++static int fp16acc_fwd_mode(const int seqlen_k, const bool fp16_in) {
++    if (!fp16_in && seqlen_k < 1024) { return 0; }
+     const char *env = std::getenv("FLASH_ATTN_FP16ACC_FWD");
+     if (env == nullptr || env[0] == '\0') { return 1; }
+-    if (env[0] == '0') { return 0; }
++    if (env[0] == '0') { return fp16_in ? 1 : 0; }
+     return env[0] == 'a' ? 2 : 1;
+ }
+ 
+@@ -535,9 +538,7 @@ mha_fwd(Tensor &q,         // batch_size x seqlen_q x num_heads x round_multiple
+         && !return_softmax && !seqlenq_ngroups_swapped;
+     STD_TORCH_CHECK(!fp16_in || fp16acc_fwd_shape,
+                     "fp16 q, k, v with a bf16 out is the fp16acc forward's input; this call cannot take it");
+-    const char *fwd_env = std::getenv("FLASH_ATTN_FP16ACC_FWD");
+-    const int fwd_mode = fp16_in ? (fwd_env != nullptr && fwd_env[0] == 'a' ? 2 : 1)
+-                                 : fp16acc_fwd_mode(seqlen_k);
++    const int fwd_mode = fp16acc_fwd_mode(seqlen_k, fp16_in);
+     const bool fp16acc_fwd = fwd_mode > 0 && (q_dtype == ScalarType::BFloat16 || fp16_in)
+         && fp16acc_fwd_shape;
+     Tensor q_in = q, k_in = k, v_in = v;
+@@ -1040,11 +1041,11 @@ mha_bwd(const Tensor &dout,  // batch_size x seqlen_q x num_heads, x multiple_of
+                      /*unpadded_lse*/false);
+     params.dq_accum_split_stride = !deterministic ? 0 : dq_accum.stride(0);
+     params.do_scale_ptr = fp16acc ? static_cast<const float *>(do_scale.data_ptr()) : nullptr;
+-    params.fp16acc_s = fp16acc && fp16acc_fwd_mode(seqlen_k) == 2;
++    params.fp16acc_s = fp16acc && fp16acc_fwd_mode(seqlen_k, fp16_in) == 2;
+     // dq_accum is read as fp16 (the first half of the fp32 buffer); FLASH_ATTN_FP16ACC_DQ=32 keeps it fp32
+     const char *dq_env = std::getenv("FLASH_ATTN_FP16ACC_DQ");
+     const bool dq32 = dq_env && dq_env[0] == '3' && dq_env[1] == '2';
+-    params.fp16acc_dq16 = fp16acc && !params.fp16acc_s && !dq32;
++    params.fp16acc_dq16 = fp16acc && !dq32;
+     // FLASH_ATTN_FP16ACC_DQ_SHIFT=-2: the dq16 variant with dS, and so dq_accum, times 2^-2 (range
+     // for MOSS-Image's last blocks); unset or 0 takes 2^0
+     const char *dq_shift_env = std::getenv("FLASH_ATTN_FP16ACC_DQ_SHIFT");
+diff --git a/csrc/flash_attn/src/flash_bwd_hdim128_fp16acc_sm80.cu b/csrc/flash_attn/src/flash_bwd_hdim128_fp16acc_sm80.cu
+index 83b14f6..64b843b 100644
+--- a/csrc/flash_attn/src/flash_bwd_hdim128_fp16acc_sm80.cu
++++ b/csrc/flash_attn/src/flash_bwd_hdim128_fp16acc_sm80.cu
+@@ -57,7 +57,11 @@ void run_mha_bwd_fp16acc(Flash_bwd_params &params, cudaStream_t stream) {
+             run_flash_bwd_fp16acc<Flash_bwd_fp16acc_kernel_traits<128, 64, 128, 8, 2, 4, 2, false, false>>(params, stream);
+         }
+     } else {
+-        if (params.fp16acc_s) {
++        if (params.fp16acc_s && params.fp16acc_dq16 && params.fp16acc_dq_shift == -2) {
++            run_flash_bwd_fp16acc<Flash_bwd_fp16acc_kernel_traits<128, 64, 64, 8, 4, 2, 2, true, false, true, true, -2>>(params, stream);
++        } else if (params.fp16acc_s && params.fp16acc_dq16) {
++            run_flash_bwd_fp16acc<Flash_bwd_fp16acc_kernel_traits<128, 64, 64, 8, 4, 2, 2, true, false, true, true>>(params, stream);
++        } else if (params.fp16acc_s) {
+             run_flash_bwd_fp16acc<Flash_bwd_fp16acc_kernel_traits<128, 64, 64, 8, 4, 2, 2, true, false, true>>(params, stream);
+         } else if (params.fp16acc_dq16 && params.fp16acc_dq_shift == -2) {
+             run_flash_bwd_fp16acc<Flash_bwd_fp16acc_kernel_traits<128, 64, 64, 8, 4, 2, 2, true, false, false, true, -2>>(params, stream);
+diff --git a/csrc/flash_attn/src/flash_bwd_kernel.h b/csrc/flash_attn/src/flash_bwd_kernel.h
+index c7126fb..0991f31 100644
+--- a/csrc/flash_attn/src/flash_bwd_kernel.h
++++ b/csrc/flash_attn/src/flash_bwd_kernel.h
+@@ -489,10 +489,12 @@ inline __device__ void compute_dq_dk_dv_1colblock(const Params &params, const in
+         // if (cute::thread0()) { print(tSrK); }
+         if constexpr (Kernel_traits::Fp16AccS) {
+             Tensor acc_s16 = partition_fragment_C(tiled_mma_sdp_acc, Shape<Int<kBlockM>, Int<kBlockN>>{});
++            Tensor acc_s16_hi = partition_fragment_C(tiled_mma_sdp_acc, Shape<Int<kBlockM>, Int<kBlockN>>{});
+             clear(acc_s16);
+-            FLASH_NAMESPACE::gemm(acc_s16, tSrQ, tSrK, tSsQ, tSsK, tiled_mma_sdp_acc,
++            clear(acc_s16_hi);
++            FLASH_NAMESPACE::gemm_halves(acc_s16, acc_s16_hi, tSrQ, tSrK, tSsQ, tSsK, tiled_mma_sdp_acc,
+                         smem_tiled_copy_QdO, smem_tiled_copy_KV, smem_thr_copy_QdO, smem_thr_copy_KV);
+-            FLASH_NAMESPACE::add_fp16_accum(acc_s, acc_s16);
++            FLASH_NAMESPACE::add_fp16_accum2(acc_s, acc_s16, acc_s16_hi);
+         } else {
+             FLASH_NAMESPACE::gemm(acc_s, tSrQ, tSrK, tSsQ, tSsK, tiled_mma_sdp,
+                         smem_tiled_copy_QdO, smem_tiled_copy_KV, smem_thr_copy_QdO, smem_thr_copy_KV);
+diff --git a/csrc/flash_attn/src/flash_fwd_kernel.h b/csrc/flash_attn/src/flash_fwd_kernel.h
+index b8bb8a7..327248b 100644
+--- a/csrc/flash_attn/src/flash_fwd_kernel.h
++++ b/csrc/flash_attn/src/flash_fwd_kernel.h
+@@ -319,12 +319,14 @@ inline __device__ void compute_attn_1rowblock(const Params &params, const int bi
+ 
+         if constexpr (Kernel_traits::Fp16AccS) {
+             Tensor acc_s16 = partition_fragment_C(tiled_mma_acc, Shape<Int<kBlockM>, Int<kBlockN>>{});
++            Tensor acc_s16_hi = partition_fragment_C(tiled_mma_acc, Shape<Int<kBlockM>, Int<kBlockN>>{});
+             clear(acc_s16);
+-            FLASH_NAMESPACE::gemm</*A_in_regs=*/Kernel_traits::Is_Q_in_regs>(
+-                acc_s16, tSrQ, tSrK, tSsQ, tSsK, tiled_mma_acc, smem_tiled_copy_Q, smem_tiled_copy_K,
++            clear(acc_s16_hi);
++            FLASH_NAMESPACE::gemm_halves</*A_in_regs=*/Kernel_traits::Is_Q_in_regs>(
++                acc_s16, acc_s16_hi, tSrQ, tSrK, tSsQ, tSsK, tiled_mma_acc, smem_tiled_copy_Q, smem_tiled_copy_K,
+                 smem_thr_copy_Q, smem_thr_copy_K
+             );
+-            FLASH_NAMESPACE::add_fp16_accum(acc_s, acc_s16);
++            FLASH_NAMESPACE::add_fp16_accum2(acc_s, acc_s16, acc_s16_hi);
+         } else {
+             FLASH_NAMESPACE::gemm</*A_in_regs=*/Kernel_traits::Is_Q_in_regs>(
+                 acc_s, tSrQ, tSrK, tSsQ, tSsK, tiled_mma, smem_tiled_copy_Q, smem_tiled_copy_K,
+@@ -403,12 +405,14 @@ inline __device__ void compute_attn_1rowblock(const Params &params, const int bi
+ 
+         if constexpr (Kernel_traits::Fp16AccS) {
+             Tensor acc_s16 = partition_fragment_C(tiled_mma_acc, Shape<Int<kBlockM>, Int<kBlockN>>{});
++            Tensor acc_s16_hi = partition_fragment_C(tiled_mma_acc, Shape<Int<kBlockM>, Int<kBlockN>>{});
+             clear(acc_s16);
+-            FLASH_NAMESPACE::gemm</*A_in_regs=*/Kernel_traits::Is_Q_in_regs>(
+-                acc_s16, tSrQ, tSrK, tSsQ, tSsK, tiled_mma_acc, smem_tiled_copy_Q, smem_tiled_copy_K,
++            clear(acc_s16_hi);
++            FLASH_NAMESPACE::gemm_halves</*A_in_regs=*/Kernel_traits::Is_Q_in_regs>(
++                acc_s16, acc_s16_hi, tSrQ, tSrK, tSsQ, tSsK, tiled_mma_acc, smem_tiled_copy_Q, smem_tiled_copy_K,
+                 smem_thr_copy_Q, smem_thr_copy_K
+             );
+-            FLASH_NAMESPACE::add_fp16_accum(acc_s, acc_s16);
++            FLASH_NAMESPACE::add_fp16_accum2(acc_s, acc_s16, acc_s16_hi);
+         } else {
+             FLASH_NAMESPACE::gemm</*A_in_regs=*/Kernel_traits::Is_Q_in_regs>(
+                 acc_s, tSrQ, tSrK, tSsQ, tSsK, tiled_mma, smem_tiled_copy_Q, smem_tiled_copy_K,
+diff --git a/csrc/flash_attn/src/kernel_traits.h b/csrc/flash_attn/src/kernel_traits.h
+index 2906695..b8a6c91 100644
+--- a/csrc/flash_attn/src/kernel_traits.h
++++ b/csrc/flash_attn/src/kernel_traits.h
+@@ -363,7 +363,9 @@ struct Flash_bwd_kernel_traits : public Base {
+ ////////////////////////////////////////////////////////////////////////////////////////////////////
+ 
+ // The fp16 kernel with dP, dV, dK and dQ accumulated in fp16 inside a tile. S keeps fp32
+-// accumulation: fp16 accumulation of QK^T alone puts dK and dV at about 2x the error.
++// accumulation unless Fp16AccS_: then QK^T goes into two fp16 accumulators, one per half of the
++// head dim, summed in fp32 (one accumulator over the whole head dim puts dK and dV at 1.5-1.7x
++// this kernel's error, two at 1.2-1.3x on Anima's calls).
+ template<int kHeadDim_, int kBlockM_, int kBlockN_, int kNWarps_,
+          int AtomLayoutMSdP_, int AtomLayoutNdKV, int AtomLayoutMdQ,
+          bool Is_V_in_regs_, bool No_double_buffer_, bool Fp16AccS_ = false, bool Fp16dQ_ = false,
+@@ -394,7 +396,8 @@ struct Flash_bwd_fp16acc_kernel_traits
+         Tile<Int<16 * AtomLayoutMdQ>, Int<16 * kNWarps_ / AtomLayoutMdQ>, _16>>;
+ };
+ 
+-// The fp16 forward kernel with PV, and S when Fp16AccS_, accumulated in fp16 inside a tile.
++// The fp16 forward kernel with PV accumulated in fp16 inside a tile, and S when Fp16AccS_ (two
++// fp16 accumulators, one per half of the head dim, summed in fp32).
+ template<int kHeadDim_, int kBlockM_, int kBlockN_, int kNWarps_, bool Fp16AccS_>
+ struct Flash_fwd_fp16acc_kernel_traits
+     : public Flash_fwd_kernel_traits<kHeadDim_, kBlockM_, kBlockN_, kNWarps_, false, false, cutlass::half_t> {
+diff --git a/csrc/flash_attn/src/utils.h b/csrc/flash_attn/src/utils.h
+index 0958be3..0366dee 100644
+--- a/csrc/flash_attn/src/utils.h
++++ b/csrc/flash_attn/src/utils.h
+@@ -161,6 +161,43 @@ __forceinline__ __device__ void gemm(Tensor0 &acc, Tensor1 &tCrA, Tensor2 &tCrB,
+ 
+ ////////////////////////////////////////////////////////////////////////////////////////////////////
+ 
++// gemm with the K loop's first half accumulated in acc_lo and its second half in acc_hi: two fp16
++// accumulators that each see half of the head dim (add_fp16_accum2 sums them in fp32)
++template<bool A_in_regs=false, bool B_in_regs=false, typename Tensor0, typename Tensor1,
++         typename Tensor2, typename Tensor3, typename Tensor4,
++         typename TiledMma, typename TiledCopyA, typename TiledCopyB,
++         typename ThrCopyA, typename ThrCopyB>
++__forceinline__ __device__ void gemm_halves(Tensor0 &acc_lo, Tensor0 &acc_hi, Tensor1 &tCrA, Tensor2 &tCrB,
++                            Tensor3 const& tCsA, Tensor4 const& tCsB, TiledMma tiled_mma,
++                            TiledCopyA smem_tiled_copy_A, TiledCopyB smem_tiled_copy_B,
++                            ThrCopyA smem_thr_copy_A, ThrCopyB smem_thr_copy_B) {
++    CUTE_STATIC_ASSERT_V(size<1>(tCrA) == size<1>(acc_lo));                  // MMA_M
++    CUTE_STATIC_ASSERT_V(size<1>(tCrB) == size<2>(acc_lo));                  // MMA_N
++    CUTE_STATIC_ASSERT_V(size<2>(tCrA) == size<2>(tCrB));                     // MMA_K
++    constexpr int kSteps = decltype(size<2>(tCrA))::value;
++    static_assert(kSteps % 2 == 0);
++    Tensor tCrA_copy_view = smem_thr_copy_A.retile_D(tCrA);
++    CUTE_STATIC_ASSERT_V(size<1>(tCsA) == size<1>(tCrA_copy_view));            // M
++    Tensor tCrB_copy_view = smem_thr_copy_B.retile_D(tCrB);
++    CUTE_STATIC_ASSERT_V(size<1>(tCsB) == size<1>(tCrB_copy_view));            // N
++    if (!A_in_regs) { cute::copy(smem_tiled_copy_A, tCsA(_, _, _0{}), tCrA_copy_view(_, _, _0{})); }
++    if (!B_in_regs) { cute::copy(smem_tiled_copy_B, tCsB(_, _, _0{}), tCrB_copy_view(_, _, _0{})); }
++    #pragma unroll
++    for (int i = 0; i < kSteps; ++i) {
++        if (i < kSteps - 1) {
++            if (!A_in_regs) { cute::copy(smem_tiled_copy_A, tCsA(_, _, i + 1), tCrA_copy_view(_, _, i + 1)); }
++            if (!B_in_regs) { cute::copy(smem_tiled_copy_B, tCsB(_, _, i + 1), tCrB_copy_view(_, _, i + 1)); }
++        }
++        if (i < kSteps / 2) {
++            cute::gemm(tiled_mma, tCrA(_, _, i), tCrB(_, _, i), acc_lo);
++        } else {
++            cute::gemm(tiled_mma, tCrA(_, _, i), tCrB(_, _, i), acc_hi);
++        }
++    }
++}
++
++////////////////////////////////////////////////////////////////////////////////////////////////////
++
+ template<typename Tensor0, typename Tensor1, typename Tensor2, typename Tensor3,
+          typename TiledMma, typename TiledCopy, typename ThrCopy>
+ __forceinline__ __device__ void gemm_rs(Tensor0 &acc, Tensor1 &tCrA, Tensor2 &tCrB, Tensor3 const& tCsB,
+@@ -260,6 +297,14 @@ __forceinline__ __device__ void add_fp16_accum(Tensor<Engine0, Layout> &acc, Ten
+     for (int i = 0; i < size(acc); ++i) { acc(i) += static_cast<float>(a16(i)); }
+ }
+ 
++// acc += lo + hi, each widened to fp32 first
++template <typename Engine0, typename Engine1, typename Layout>
++__forceinline__ __device__ void add_fp16_accum2(Tensor<Engine0, Layout> &acc, Tensor<Engine1, Layout> const &lo,
++                                                Tensor<Engine1, Layout> const &hi) {
++    #pragma unroll
++    for (int i = 0; i < size(acc); ++i) { acc(i) += static_cast<float>(lo(i)) + static_cast<float>(hi(i)); }
++}
++
+ template <typename Engine, typename Layout>
+ __forceinline__ __device__ void relu_(Tensor<Engine, Layout> &tensor) {
+     constexpr int numel = decltype(size(tensor))::value;

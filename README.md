@@ -117,3 +117,7 @@ build and working on a patch: [`docs/build.md`](docs/build.md). What was tried a
 ## Licence
 
 FlashAttention is BSD-3-Clause, copyright its contributors; see `LICENSE` and `AUTHORS`.
+
+## Acknowledgements
+
+Thanks to Claude Fable 5.2 for core works, Opus 5.5 for repetitive works, and ChatGPT Astra 6.2 for some intuitions.

@@ -2,8 +2,9 @@
 
 What `patches/dotile.patch` changes, measured on the released wheel (`261205`) on an RTX 5070 Ti:
 error on synthetic dO and on captured calls of Anima and MOSS-Image, kernel time, and a compiled
-LoRA step. Scripts and raw numbers are in the private research checkout. The kernel times and the
-step time point in different directions; both are in Facts.
+LoRA step. Scripts and raw numbers are in the private research checkout. The kernel table's shapes
+read faster and the step slower: the step's token counts run another variant of the main kernel
+(the last part of Kernel time).
 
 ## Facts
 
@@ -96,6 +97,29 @@ calls, random input, the two scales switched by environment in one process.
   eight rows, +107 µs on MOSS-Image t2i `s_acc=1` (6.574 to 6.681 ms), and +145 µs on Anima self
   `s_acc=1`, where the repeats of each arm span 3.51–3.90 ms.
 
+The main kernel by token count (the same read, a second run). FlashAttention launches a second
+variant of it when the query or key count is not a multiple of 64. One scale a head → per 64 rows:
+
+| tokens × heads | multiple of 64 | `s_acc=1` | `s_acc=0` |
+|---|---|---|---|
+| 2,990 × 16 | no | 1197 → 1232 | 1350 → 1349 |
+| 4,104 × 16 | no | 2238 → 2300 | 2525 → 2529 |
+| 4,200 × 16 | no | 2422 → 2489 | 2721 → 2711 |
+| 4,600 × 16 | no | 2839 → 2929 | 3186 → 3184 |
+| 4,600 × 24 | no | 4265 → 4367 | 4743 → 5065 (4765 → 4783 in the first run) |
+| 4,104 × 16 on 512 keys | no | 301 → 309 | 340 → 340 |
+| 3,520 × 16 | yes | 1712 → 1692 | 1927 → 1844 |
+| 4,096 × 16 | yes | 2265 → 2254 | 2496 → 2471 |
+| 4,160 × 16 | yes | 2321 → 2458 (each arm's five profiles span 2305–2582) | 2585 → 2518 |
+| 4,608 × 16 | yes | 3132 → 2968 | 3476 → 3162 |
+| 4,096 × 24 | yes | 3420 → 3419 | 3723 → 3737 |
+| 4,608 × 24 | yes | 4608 → 4383 | 5053 → 4768 |
+
+- The kernels summed at 4,104 × 16: +54 µs a call under `s_acc=1`, −1 under `s_acc=0`, −1 on 512
+  keys under `s_acc=1`.
+- `cuobjdump -res-usage`: the `s_acc=1` main kernel at shift 0 takes 228 registers (multiples of
+  64) and 232 (others) under one scale a head, 243 and 234 per 64 rows; stack 0 in every variant.
+
 ### A compiled LoRA step
 
 Anima LoRA, int8 full, compiled, 2,990–4,200 tokens, blocks 6 and 25 on `s_acc=0` and the rest on
@@ -106,7 +130,7 @@ Anima LoRA, int8 full, compiled, 2,990–4,200 tokens, blocks 6 and 25 on `s_acc
 | step, ms | 369.1 | 371.3 | +2.8 (quartiles −4.8, +8.2) | 6.4 and −4.1 |
 | backward, ms | 220.3 | 222.3 | +1.9 (quartiles −0.8, +5.8) | 0.5 and 0.3 |
 
-Non-finite losses: 0.
+Non-finite losses: 0. Of the 180 steps, 12 had a token count that is a multiple of 64.
 
 `grid.py` on the released wheel: the table of [`docs/limits.md`](../docs/limits.md). Its two rows
 with one large dO row read dQ 1.29x and dK 0.96x stock at V scale 1 (L 8192, uniform attention)
@@ -127,8 +151,17 @@ MOSS-Image), and so does the one call of a turbo iteration that carried a real o
 The scale does nothing for a call whose error is a single row's own rounding (the block 13 call),
 and nothing for small V, where dP itself is small: those limits stay in `docs/limits.md`.
 
-On time, the kernels alone come out a little ahead on Anima's shapes, because a kernel launch is
-removed, and the compiled step reads 2 ms the other way in its backward. The step's figure is the
-one a user gets. The two are not reconciled: the step runs fp16 leaves and real dO at varying token
-counts, the kernel table random input at one. MOSS-Image t2i with `s_acc=1` is slower in the main
-kernel by about 0.1 ms a call on two builds; a MOSS-Image step under the new scale was not timed.
+On time, removing a kernel launch saves 16–35 µs a call where the main kernel is level, and the
+main kernel is not level everywhere. A training step's token count is seldom a multiple of 64, so
+its calls run the variant with the bounds handling, and under `s_acc=1` that variant came out
+2.4–3.2% slower with the scale per 64 rows at every such count read. By the table, the 26
+self-attention calls of an Anima step at +54 µs and the rest at about 0 make +1.4 ms, against +1.9
+measured. MOSS-Image t2i's 4,600 tokens are the same case, about 0.1 ms a call; a MOSS-Image step
+under the new scale was not timed.
+
+No register spill explains it, and the multiples of 64 move by −5% to +6% with no pattern. The
+scale adds a multiply where each tile's fp16 partials of dK and dV are drained into fp32, work
+that [`docs/notes.md`](../docs/notes.md) found is not hidden behind the tensor pipe; why one
+variant pays for it under `s_acc=1` and the other does not was not read.
+A speed table measured only at 4,096 or 8,192 tokens, the README's included, does not show a
+step's variant.

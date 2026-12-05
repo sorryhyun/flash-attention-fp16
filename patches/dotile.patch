@@ -1,0 +1,255 @@
+diff --git a/csrc/flash_attn/flash_api.cpp b/csrc/flash_attn/flash_api.cpp
+index 1a60bf4..102eca1 100644
+--- a/csrc/flash_attn/flash_api.cpp
++++ b/csrc/flash_attn/flash_api.cpp
+@@ -1006,7 +1006,25 @@ mha_bwd(const Tensor &dout,  // batch_size x seqlen_q x num_heads, x multiple_of
+         && !(fp16acc_env && fp16acc_env[0] == '0'));
+     Tensor do_scale;
+     Tensor q_in = q, k_in = k, v_in = v, dout_in = dout, dout_bf16;
+-    if (fp16acc) {
++    // dq_accum is read as fp16 (the first half of the fp32 buffer); FLASH_ATTN_FP16ACC_DQ=32 keeps it fp32
++    const char *dq_env = std::getenv("FLASH_ATTN_FP16ACC_DQ");
++    const bool dq32 = dq_env && dq_env[0] == '3' && dq_env[1] == '2';
++    // dO is divided by its max over each 64-row m block (the fp16acc kernels' kBlockM), taken
++    // inside the pre-kernel; FLASH_ATTN_FP16ACC_DOTILE=0, or the fp32 dq_accum, takes one max per
++    // (batch, head) in a kernel of its own
++    const char *dotile_env = std::getenv("FLASH_ATTN_FP16ACC_DOTILE");
++    const bool dotile = fp16acc && !dq32 && !(dotile_env && dotile_env[0] == '0');
++    const int do_scale_tiles = (seqlen_q + 63) / 64;
++    if (fp16acc && dotile) {
++        dout_bf16 = torch::stable::contiguous(dout);
++        do_scale = torch::stable::new_empty(dout_bf16, {batch_size * num_heads * do_scale_tiles}, ScalarType::Float);
++        dout_in = torch::stable::new_empty(dout_bf16, dout_bf16.sizes(), ScalarType::Half);
++        if (!fp16_in) {
++            q_in = torch::stable::to(q, ScalarType::Half);
++            k_in = torch::stable::to(k, ScalarType::Half);
++            v_in = torch::stable::to(v, ScalarType::Half);
++        }
++    } else if (fp16acc) {
+         // Captured dO is about 1e-7, under fp16's normal range: the pre-kernel writes dO / max|dO|
+         // per (batch, head) in fp16, and the epilogues multiply it back.
+         dout_bf16 = torch::stable::contiguous(dout);
+@@ -1049,9 +1067,8 @@ mha_bwd(const Tensor &dout,  // batch_size x seqlen_q x num_heads, x multiple_of
+     params.dq_accum_split_stride = !deterministic ? 0 : dq_accum.stride(0);
+     params.do_scale_ptr = fp16acc ? static_cast<const float *>(do_scale.data_ptr()) : nullptr;
+     params.fp16acc_s = fp16acc && fp16acc_fwd_mode(seqlen_k, fp16_in, s_acc) == 2;
+-    // dq_accum is read as fp16 (the first half of the fp32 buffer); FLASH_ATTN_FP16ACC_DQ=32 keeps it fp32
+-    const char *dq_env = std::getenv("FLASH_ATTN_FP16ACC_DQ");
+-    const bool dq32 = dq_env && dq_env[0] == '3' && dq_env[1] == '2';
++    params.fp16acc_dotile = dotile;
++    params.do_scale_tiles = do_scale_tiles;
+     params.fp16acc_dq16 = fp16acc && !dq32;
+     // FLASH_ATTN_FP16ACC_DQ_SHIFT=-2: the dq16 variant with dS, and so dq_accum, times 2^-2 (range
+     // for MOSS-Image's last blocks); unset or 0 takes 2^0
+diff --git a/csrc/flash_attn/src/flash.h b/csrc/flash_attn/src/flash.h
+index b263331..110c069 100644
+--- a/csrc/flash_attn/src/flash.h
++++ b/csrc/flash_attn/src/flash.h
+@@ -165,8 +165,11 @@ struct Flash_bwd_params : public Flash_fwd_params {
+     void *__restrict__ dk_ptr;
+     void *__restrict__ dv_ptr;
+ 
+-    // fp16acc: dO was divided by this, one value per (batch, head)
++    // fp16acc: dO was divided by this, one value per (batch, head); with fp16acc_dotile one per
++    // (batch, head, m block), do_scale_tiles m blocks a head, written by the pre-kernel
+     const float *__restrict__ do_scale_ptr;
++    bool fp16acc_dotile;
++    int do_scale_tiles;
+     bool fp16acc_s;
+     // fp16acc: dq_accum holds fp16 and takes the dQ fragment by red.add.f16x2
+     bool fp16acc_dq16;
+diff --git a/csrc/flash_attn/src/flash_bwd_hdim128_fp16acc_sm80.cu b/csrc/flash_attn/src/flash_bwd_hdim128_fp16acc_sm80.cu
+index 64b843b..87e7e79 100644
+--- a/csrc/flash_attn/src/flash_bwd_hdim128_fp16acc_sm80.cu
++++ b/csrc/flash_attn/src/flash_bwd_hdim128_fp16acc_sm80.cu
+@@ -50,7 +50,18 @@ void run_mha_bwd_fp16acc(Flash_bwd_params &params, cudaStream_t stream) {
+     if (status_ != cudaSuccess) {
+       C10_CUDA_CHECK(status_);
+     }
+-    if (max_smem_per_block >= 144 * 1024) {
++    if (params.fp16acc_dotile) {
++        // the dO scale per m block: the dq16 kernels on the 64x64 tile, at both shifts
++        if (params.fp16acc_s && params.fp16acc_dq_shift == -2) {
++            run_flash_bwd_fp16acc<Flash_bwd_fp16acc_kernel_traits<128, 64, 64, 8, 4, 2, 2, true, false, true, true, -2, true>>(params, stream);
++        } else if (params.fp16acc_s) {
++            run_flash_bwd_fp16acc<Flash_bwd_fp16acc_kernel_traits<128, 64, 64, 8, 4, 2, 2, true, false, true, true, 0, true>>(params, stream);
++        } else if (params.fp16acc_dq_shift == -2) {
++            run_flash_bwd_fp16acc<Flash_bwd_fp16acc_kernel_traits<128, 64, 64, 8, 4, 2, 2, true, false, false, true, -2, true>>(params, stream);
++        } else {
++            run_flash_bwd_fp16acc<Flash_bwd_fp16acc_kernel_traits<128, 64, 64, 8, 4, 2, 2, true, false, false, true, 0, true>>(params, stream);
++        }
++    } else if (max_smem_per_block >= 144 * 1024) {
+         if (params.fp16acc_s) {
+             run_flash_bwd_fp16acc<Flash_bwd_fp16acc_kernel_traits<128, 64, 128, 8, 2, 4, 2, false, false, true>>(params, stream);
+         } else {
+diff --git a/csrc/flash_attn/src/flash_bwd_kernel.h b/csrc/flash_attn/src/flash_bwd_kernel.h
+index 0991f31..4cd2486 100644
+--- a/csrc/flash_attn/src/flash_bwd_kernel.h
++++ b/csrc/flash_attn/src/flash_bwd_kernel.h
+@@ -470,6 +470,15 @@ inline __device__ void compute_dq_dk_dv_1colblock(const Params &params, const in
+     const float alibi_slope = !Has_alibi || params.alibi_slopes_ptr == nullptr ? 0.0f : reinterpret_cast<float *>(params.alibi_slopes_ptr)[bidb * params.alibi_slopes_batch_stride + bidh] / params.scale_softmax;
+     FLASH_NAMESPACE::Alibi<Is_causal> alibi(alibi_slope, binfo.actual_seqlen_k, binfo.actual_seqlen_q);
+ 
++    // DoTile: an m block's dO scale, for its dK and dV fragments. The next block's is read beside
++    // the next block's LSE: a global load at the top of the loop sits ahead of the shared-memory
++    // loads that feed the first MMA.
++    float tile_scale = 1.f, tile_scale_next = 1.f;
++    const float *tile_scales = nullptr;
++    if constexpr (Kernel_traits::DoTile) {
++        tile_scales = params.do_scale_ptr + (bidb * params.h + bidh) * params.do_scale_tiles;
++        if (m_block >= m_block_min) { tile_scale = tile_scales[m_block]; }
++    }
+     for (; m_block >= m_block_min; --m_block) {
+         Tensor acc_s = partition_fragment_C(tiled_mma_sdp, Shape<Int<kBlockM>, Int<kBlockN>>{});  // (MMA=4, MMA_N, MMA_N)
+         clear(acc_s);
+@@ -681,7 +690,11 @@ inline __device__ void compute_dq_dk_dv_1colblock(const Params &params, const in
+             clear(acc_dv16);
+             FLASH_NAMESPACE::gemm(acc_dv16, tdVrPt, tdVrdO, tdVsPt, tdVsdOt, tiled_mma_dkv_acc,
+                         smem_tiled_copy_PdSt, smem_tiled_copy_QdOt, smem_thr_copy_PdSt, smem_thr_copy_QdOt);
+-            FLASH_NAMESPACE::add_fp16_accum(acc_dv, acc_dv16);
++            if constexpr (Kernel_traits::DoTile) {
++                FLASH_NAMESPACE::add_fp16_accum_scaled(acc_dv, acc_dv16, tile_scale);
++            } else {
++                FLASH_NAMESPACE::add_fp16_accum(acc_dv, acc_dv16);
++            }
+         } else {
+             FLASH_NAMESPACE::gemm(acc_dv, tdVrPt, tdVrdO, tdVsPt, tdVsdOt, tiled_mma_dkv,
+                         smem_tiled_copy_PdSt, smem_tiled_copy_QdOt, smem_thr_copy_PdSt, smem_thr_copy_QdOt);
+@@ -732,6 +745,7 @@ inline __device__ void compute_dq_dk_dv_1colblock(const Params &params, const in
+             #pragma unroll
+             for (int mi = 0; mi < size(lse); ++mi) { lse(mi) = gLSE(get<0>(taccScS_row(mi))); }
+             gdPsum.data() = gdPsum.data() + (-int(kBlockM));
++            if constexpr (Kernel_traits::DoTile) { tile_scale_next = tile_scales[m_block - 1]; }
+         }
+ 
+         if constexpr (Fp16dQ) {
+@@ -764,12 +778,17 @@ inline __device__ void compute_dq_dk_dv_1colblock(const Params &params, const in
+             clear(acc_dk16);
+             FLASH_NAMESPACE::gemm(acc_dk16, tdKrdSt, tdKrQt, tdKsdSt, tdKsQt, tiled_mma_dkv_acc,
+                         smem_tiled_copy_PdSt, smem_tiled_copy_QdOt, smem_thr_copy_PdSt, smem_thr_copy_QdOt);
+-            FLASH_NAMESPACE::add_fp16_accum(acc_dk, acc_dk16);
++            if constexpr (Kernel_traits::DoTile) {
++                FLASH_NAMESPACE::add_fp16_accum_scaled(acc_dk, acc_dk16, tile_scale);
++            } else {
++                FLASH_NAMESPACE::add_fp16_accum(acc_dk, acc_dk16);
++            }
+         } else {
+             FLASH_NAMESPACE::gemm(acc_dk, tdKrdSt, tdKrQt, tdKsdSt, tdKsQt, tiled_mma_dkv,
+                         smem_tiled_copy_PdSt, smem_tiled_copy_QdOt, smem_thr_copy_PdSt, smem_thr_copy_QdOt);
+         }
+         // if (cute::thread0()) { print(acc_dk); }
++        tile_scale = tile_scale_next;
+         if (Double_buffer) {  // Double buffer for sQ
+             tdKsQt.data() = tdKsQt.data() + (m_block % 2 == 0 ? size(sQ) : -size(sQ));
+         }
+@@ -813,7 +832,8 @@ inline __device__ void compute_dq_dk_dv_1colblock(const Params &params, const in
+     #pragma unroll
+     for (int i = 0; i < size(acc_dk); ++i) { acc_dk(i) *= params.scale_softmax_rp_dropout; }
+     if constexpr (Fp16Acc) {
+-        const float do_scale = params.do_scale_ptr[bidb * params.h + bidh];
++        // DoTile: each m block's fragment took its scale when it was added
++        const float do_scale = Kernel_traits::DoTile ? 1.f : params.do_scale_ptr[bidb * params.h + bidh];
+         #pragma unroll
+         for (int i = 0; i < size(acc_dk); ++i) {
+             acc_dk(i) *= do_scale / kdQScale;
+diff --git a/csrc/flash_attn/src/flash_bwd_preprocess_kernel.h b/csrc/flash_attn/src/flash_bwd_preprocess_kernel.h
+index 34d9893..b0f8c6a 100644
+--- a/csrc/flash_attn/src/flash_bwd_preprocess_kernel.h
++++ b/csrc/flash_attn/src/flash_bwd_preprocess_kernel.h
+@@ -168,9 +168,33 @@ inline __device__ void compute_dot_do_o(const Params &params) {
+     // results (dQ and dK) by 1/p_dropout. So we need to keep dP_sum scaled down by p_dropout here,
+     // so that (dP - dP_sum) is on the same scale.
+     if constexpr (Fp16Acc) {
++        float do_scale;
++        if constexpr (Kernel_traits::DoTile) {
++            // max |dO| over this m block, from the bf16 bits in the registers (rows past the
++            // sequence were cleared): per thread, per warp, then over the block's warps
++            __shared__ float s_do_max[Kernel_traits::kNThreads / 32];
++            Tensor do_bits = make_tensor(make_rmem_ptr<uint16_t>(tdOrdO.data()), tdOrdO.layout());
++            float do_max = 0.f;
++            #pragma unroll
++            for (int i = 0; i < size(do_bits); ++i) {
++                do_max = fmaxf(do_max, __uint_as_float(static_cast<uint32_t>(do_bits(i) & 0x7fffu) << 16));
++            }
++            #pragma unroll
++            for (int o = 16; o > 0; o >>= 1) { do_max = fmaxf(do_max, __shfl_xor_sync(0xffffffff, do_max, o)); }
++            if ((tidx & 31) == 0) { s_do_max[tidx >> 5] = do_max; }
++            __syncthreads();
++            #pragma unroll
++            for (int w = 0; w < Kernel_traits::kNThreads / 32; ++w) { do_max = fmaxf(do_max, s_do_max[w]); }
++            do_scale = fmaxf(do_max, 1e-30f);
++            if (tidx == 0) {
++                const_cast<float *>(params.do_scale_ptr)[(bidb * params.h + bidh) * params.do_scale_tiles + m_block] = do_scale;
++            }
++        } else {
++            do_scale = params.do_scale_ptr[bidb * params.h + bidh];
++        }
+         dot_do_o_fp16acc<Kernel_traits::kGmemThreadsPerRow>(tdOrdO, tdOrO, dP_sum,
+                                                             Kernel_traits::kNThreads / (Kernel_traits::kGmemThreadsPerRow),
+-                                                            params.do_scale_ptr[bidb * params.h + bidh]);
++                                                            do_scale);
+         Tensor gdOout = make_tensor(make_gmem_ptr(reinterpret_cast<Element *>(params.do_ptr) + row_offset_do),
+                                     Shape<Int<kBlockM>, Int<kHeadDim>>{},
+                                     make_stride(params.do_row_stride, _1{}));
+@@ -315,7 +339,9 @@ inline __device__ void convert_dQ(const Params &params, const int nsplits) {
+     if constexpr (Kernel_traits::Fp16Acc) {
+         constexpr int dQShift = Kernel_traits::dQShift;
+         constexpr float kdQScale = dQShift >= 0 ? float(1 << dQShift) : 1.f / float(1 << -dQShift);
+-        const float do_scale = params.do_scale_ptr[bidb * params.h + bidh] / kdQScale;
++        const float do_scale = (Kernel_traits::DoTile
++            ? params.do_scale_ptr[(bidb * params.h + bidh) * params.do_scale_tiles + m_block]
++            : params.do_scale_ptr[bidb * params.h + bidh]) / kdQScale;
+         #pragma unroll
+         for (int i = 0; i < size(acc_dq); ++i) { acc_dq(i) *= do_scale; }
+     }
+diff --git a/csrc/flash_attn/src/kernel_traits.h b/csrc/flash_attn/src/kernel_traits.h
+index b8a6c91..3959115 100644
+--- a/csrc/flash_attn/src/kernel_traits.h
++++ b/csrc/flash_attn/src/kernel_traits.h
+@@ -215,6 +215,7 @@ struct Flash_bwd_kernel_traits : public Base {
+     static constexpr bool Fp16AccS = false;
+     static constexpr bool Fp16dQ = false;
+     static constexpr int dQShift = 0;
++    static constexpr bool DoTile = false;
+     using TiledMmaSdPAcc = TiledMmaSdP;
+     using TiledMmadKVAcc = TiledMmadKV;
+     using TiledMmadQAcc = TiledMmadQ;
+@@ -369,7 +370,7 @@ struct Flash_bwd_kernel_traits : public Base {
+ template<int kHeadDim_, int kBlockM_, int kBlockN_, int kNWarps_,
+          int AtomLayoutMSdP_, int AtomLayoutNdKV, int AtomLayoutMdQ,
+          bool Is_V_in_regs_, bool No_double_buffer_, bool Fp16AccS_ = false, bool Fp16dQ_ = false,
+-         int dQShift_ = 0>
++         int dQShift_ = 0, bool DoTile_ = false>
+ struct Flash_bwd_fp16acc_kernel_traits
+     : public Flash_bwd_kernel_traits<kHeadDim_, kBlockM_, kBlockN_, kNWarps_, AtomLayoutMSdP_,
+                                      AtomLayoutNdKV, AtomLayoutMdQ, Is_V_in_regs_,
+@@ -381,6 +382,10 @@ struct Flash_bwd_fp16acc_kernel_traits
+     // Fp16dQ: dS carries 2^dQShift, so dq_accum and dK's fragments do too; convert_dQ and the
+     // epilogue divide it back. Under 0 it buys range for a caller whose dQ sums run large.
+     static constexpr int dQShift = dQShift_;
++    // dO is divided by its max over one m block (kBlockM query rows) in place of one (batch,
++    // head): the pre-kernel takes the max from the dO it loads, dK and dV take the scale where an
++    // m block's fp16 fragment is added to the fp32 sum, and convert_dQ takes it for dQ.
++    static constexpr bool DoTile = DoTile_;
+     using MmaAcc = MMA_Atom<SM80_16x8x16_F16F16F16F16_TN>;
+     using TiledMmaSdPAcc = TiledMMA<
+         MmaAcc,
+diff --git a/csrc/flash_attn/src/utils.h b/csrc/flash_attn/src/utils.h
+index 0366dee..904a5c8 100644
+--- a/csrc/flash_attn/src/utils.h
++++ b/csrc/flash_attn/src/utils.h
+@@ -297,6 +297,14 @@ __forceinline__ __device__ void add_fp16_accum(Tensor<Engine0, Layout> &acc, Ten
+     for (int i = 0; i < size(acc); ++i) { acc(i) += static_cast<float>(a16(i)); }
+ }
+ 
++// acc += a16 * scale
++template <typename Engine0, typename Engine1, typename Layout>
++__forceinline__ __device__ void add_fp16_accum_scaled(Tensor<Engine0, Layout> &acc, Tensor<Engine1, Layout> const &a16,
++                                                      const float scale) {
++    #pragma unroll
++    for (int i = 0; i < size(acc); ++i) { acc(i) += static_cast<float>(a16(i)) * scale; }
++}
++
+ // acc += lo + hi, each widened to fp32 first
+ template <typename Engine0, typename Engine1, typename Layout>
+ __forceinline__ __device__ void add_fp16_accum2(Tensor<Engine0, Layout> &acc, Tensor<Engine1, Layout> const &lo,

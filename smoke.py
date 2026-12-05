@@ -1,7 +1,7 @@
 """Runs an unpacked wheel on an sm_120 card: head dims 64, 72 (the 96 kernel), 128 and 256 give
 finite gradients, 72 and 256 (causal, GQA, varlen) match SDPA, the fp16acc forward is on by default
 above 1024 keys, the fp16 dQ accumulator is the default and its two switches take, `s_acc` picks S's
-forward per call, 160 raises.
+forward per call, the dO scale per 64-row block is the default, 160 raises.
 
     python smoke.py <folder the wheel was unpacked to>
 """
@@ -164,6 +164,33 @@ except RuntimeError as e:
     print(f"s_acc picks S's forward per call; s_acc=2 raises: {e}")
 else:
     raise AssertionError("s_acc=2 ran")
+
+# dO is divided by its max over each 64-row block by default (FLASH_ATTN_FP16ACC_DOTILE=0: one max
+# a head): with one dO row at 1000x the others, the other rows' dQ is closer to fp32 SDPA's
+torch.manual_seed(0)
+q, k, v = (torch.randn(1, 2048, 24, 128, device="cuda", dtype=torch.bfloat16) for _ in range(3))
+do = torch.randn(1, 2048, 24, 128, device="cuda")
+do[:, 5] *= 1000
+q2, k2, v2 = (t.float().transpose(1, 2).requires_grad_() for t in (q, k, v))
+ref = torch.nn.functional.scaled_dot_product_attention(q2, k2, v2)
+ref = torch.autograd.grad(ref, q2, do.transpose(1, 2))[0].transpose(1, 2)
+small = torch.ones(2048, dtype=torch.bool, device="cuda")
+small[:64] = False  # the block that holds the large row keeps its scale
+err = {}
+for flag in ("0", None):
+    os.environ.pop("FLASH_ATTN_FP16ACC_DOTILE", None)
+    if flag is not None:
+        os.environ["FLASH_ATTN_FP16ACC_DOTILE"] = flag
+    leaves = [t.clone().requires_grad_() for t in (q, k, v)]
+    out = flash_attn_func(*leaves)
+    got = torch.autograd.grad(out, leaves, do.to(out.dtype))
+    assert all(t.isfinite().all() for t in got), f"non-finite gradient, DOTILE={flag}"
+    err[flag] = ((got[0].float() - ref)[:, small].norm() / ref[:, small].norm()).item()
+print(
+    f"dQ of the rows outside the large row's block: {err[None]:.4f} from fp32 SDPA, "
+    f"{err['0']:.4f} under FLASH_ATTN_FP16ACC_DOTILE=0"
+)
+assert err[None] < err["0"], "the default did not take the per-block dO scale"
 
 try:
     grads(16, 160)

@@ -4,7 +4,8 @@ FlashAttention 2.8.3 for RTX 50-series cards (sm_120), with fp16 accumulation in
 for Anima and MOSS-Image. One wheel for every torch from 2.12 up (stable ABI), head dims 64, 96, 128
 and 256; the fp16 paths run at head dim 128.
 
-- backward: dP, dV, dK and dQ accumulated in fp16, dQ summed across tiles in fp16 (`dq_accum`);
+- backward: dP, dV, dK and dQ accumulated in fp16, dQ summed across tiles in fp16 (`dq_accum`),
+  dO scaled by its max over each 64 query rows;
 - forward: PV accumulated in fp16, on the 128×32 tile;
 - `FLASH_ATTN_FP16ACC_FWD=all`: QKᵀ too, in two fp16 accumulators of 64 head dims each, summed in
   fp32, in the forward and the backward;
@@ -14,20 +15,21 @@ and 256; the fp16 paths run at head dim 128.
 ## Install
 
 ```bash
-gh release download v2.8.3-sm120-hdim64-96-128-256-fp16acc-fwdpv-f16in-dq16-qkh-cu132-torch2.12plus \
-  -R sorryhyun/flash-attention-fp16 -p '*linux_x86_64.whl'
+gh release download 261205 -R sorryhyun/flash-attention-fp16 -p '*linux_x86_64.whl'
 uv pip install --no-deps --force-reinstall ./flash_attn-*.whl
 ```
 
 CUDA 13, CPython ≥ 3.10. Windows: the `win_amd64` wheel of
-`v2.8.3-sm120-hdim64-128-fp16acc-fwdpv-f16in-dq16-qkh-cu132-torch2.12plus` (head dims 64 and
-128 only; otherwise this release).
+`v2.8.3-sm120-hdim64-128-fp16acc-fwdpv-f16in-dq16-qkh-cu132-torch2.12plus` (head dims 64 and 128;
+the build of 2026-12-02, with one dO scale per head).
 
 ## Error
 
 Relative L2 distance from fp32 SDPA, ×10⁻³, median over the attention calls of real training steps,
-this release on an RTX 5070 Ti through `flash_attn_f16in_func`. Stock is FA2's bf16 forward and
-backward, ours `FLASH_ATTN_FP16ACC_FWD=all`. The lowest of a row is in bold.
+the release of 2026-12-02 (one dO scale a head) on an RTX 5070 Ti through `flash_attn_f16in_func`.
+Stock is FA2's bf16 forward and backward, ours `FLASH_ATTN_FP16ACC_FWD=all`. The lowest of a row is
+in bold. What the dO scale per 64 rows of `261205` moves, here and in Speed:
+[`reports/dotile.md`](reports/dotile.md).
 
 | | | stock | ours | ours\* |
 |---|---|---|---|---|
@@ -102,6 +104,7 @@ The fp16 paths take bf16 input at head dim 128 with no dropout, causal, window, 
 | `FLASH_ATTN_FP16ACC_FWD` | PV in fp16 from 1024 keys | `0`: bf16 forward; `all`: QKᵀ in fp16 too (two accumulators of 64 head dims), forward and backward |
 | `FLASH_ATTN_FP16ACC_DQ` | `16`, fp16 `dq_accum` | `32`: fp32 `dq_accum` |
 | `FLASH_ATTN_FP16ACC_DQ_SHIFT` | `0` | `-2`: dS times 2^-2, for MOSS-Image's range; any other value raises |
+| `FLASH_ATTN_FP16ACC_DOTILE` | `1`, dO divided by its max over each 64 query rows | `0`: one max per (batch, head); the fp32 `dq_accum` takes that one too |
 
 `flash_attn_f16in_func` needs as many K/V heads as Q heads and no causal mask, and takes the PV
 forward at any key count; `flash_attn_f16in_takes(q, k, v)` says whether a call qualifies.

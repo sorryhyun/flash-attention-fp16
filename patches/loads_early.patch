@@ -1,0 +1,73 @@
+diff --git a/csrc/flash_attn/src/flash_bwd_kernel.h b/csrc/flash_attn/src/flash_bwd_kernel.h
+index 4cd2486..ed184eb 100644
+--- a/csrc/flash_attn/src/flash_bwd_kernel.h
++++ b/csrc/flash_attn/src/flash_bwd_kernel.h
+@@ -479,15 +479,42 @@ inline __device__ void compute_dq_dk_dv_1colblock(const Params &params, const in
+         tile_scales = params.do_scale_ptr + (bidb * params.h + bidh) * params.do_scale_tiles;
+         if (m_block >= m_block_min) { tile_scale = tile_scales[m_block]; }
+     }
++    // DoTile: the next m block's LSE, dP sum and dO scale are loaded right after the barrier before
++    // sdO is reused, ahead of dQ, so dQ's and dK's GEMMs cover them and the warps do not wait on
++    // them at the loop's top barrier. The dP sum is then a fragment carried across iterations.
++    // Elsewhere the loads stay after dQ's reductions, the dP sum at the loop's top.
++    constexpr bool kLoadEarly = Kernel_traits::DoTile;
++    static_assert(!kLoadEarly || !Is_first, "gdPsum is written by dot_do_o under Is_first");
++    Tensor dP_sum = make_fragment_like(lse);
++    if constexpr (kLoadEarly) {
++        if (m_block >= m_block_min) {
++            #pragma unroll
++            for (int mi = 0; mi < size(lse); ++mi) { dP_sum(mi) = gdPsum(get<0>(taccScS_row(mi))); }
++        }
++    }
++    auto load_next_rows = [&] {
++        if (m_block > m_block_min) {
++            gLSE.data() = gLSE.data() + (-int(kBlockM));
++            #pragma unroll
++            for (int mi = 0; mi < size(lse); ++mi) { lse(mi) = gLSE(get<0>(taccScS_row(mi))); }
++            gdPsum.data() = gdPsum.data() + (-int(kBlockM));
++            if constexpr (kLoadEarly) {
++                #pragma unroll
++                for (int mi = 0; mi < size(lse); ++mi) { dP_sum(mi) = gdPsum(get<0>(taccScS_row(mi))); }
++            }
++            if constexpr (Kernel_traits::DoTile) { tile_scale_next = tile_scales[m_block - 1]; }
++        }
++    };
+     for (; m_block >= m_block_min; --m_block) {
+         Tensor acc_s = partition_fragment_C(tiled_mma_sdp, Shape<Int<kBlockM>, Int<kBlockN>>{});  // (MMA=4, MMA_N, MMA_N)
+         clear(acc_s);
+         cute::cp_async_wait<0>();
+         __syncthreads();
+ 
+-        Tensor dP_sum = make_fragment_like(lse);
+-        #pragma unroll
+-        for (int mi = 0; mi < size(lse); ++mi) { dP_sum(mi) = gdPsum(get<0>(taccScS_row(mi))); }
++        if constexpr (!kLoadEarly) {
++            #pragma unroll
++            for (int mi = 0; mi < size(lse); ++mi) { dP_sum(mi) = gdPsum(get<0>(taccScS_row(mi))); }
++        }
+ 
+         // if (cute::thread0()) { print(sK); }
+         // Tensor tSrK_copy_view = smem_thr_copy_KV.retile_D(tSrK);
+@@ -716,6 +743,7 @@ inline __device__ void compute_dq_dk_dv_1colblock(const Params &params, const in
+                 FLASH_NAMESPACE::cp_async_fence();
+             }
+         }
++        if constexpr (kLoadEarly) { load_next_rows(); }
+ 
+         if constexpr (Fp16Acc) {
+             Tensor acc_dq16 = partition_fragment_C(tiled_mma_dq_acc, Shape<Int<kBlockM>, Int<kHeadDim>>{});
+@@ -740,13 +768,7 @@ inline __device__ void compute_dq_dk_dv_1colblock(const Params &params, const in
+         }
+         // if (cute::thread0()) { print(acc_dq); }
+ 
+-        if (m_block > m_block_min) {
+-            gLSE.data() = gLSE.data() + (-int(kBlockM));
+-            #pragma unroll
+-            for (int mi = 0; mi < size(lse); ++mi) { lse(mi) = gLSE(get<0>(taccScS_row(mi))); }
+-            gdPsum.data() = gdPsum.data() + (-int(kBlockM));
+-            if constexpr (Kernel_traits::DoTile) { tile_scale_next = tile_scales[m_block - 1]; }
+-        }
++        if constexpr (!kLoadEarly) { load_next_rows(); }
+ 
+         if constexpr (Fp16dQ) {
+             // written above

@@ -15,9 +15,14 @@ and 256; the fp16 paths run at head dim 128.
 ## Install
 
 ```bash
-gh release download 261205 -R sorryhyun/flash-attention-fp16 -p '*linux_x86_64.whl'
+gh release download 261212 -R sorryhyun/flash-attention-fp16 -p '*linux_x86_64.whl'
 uv pip install --no-deps --force-reinstall ./flash_attn-*.whl
 ```
+
+`261212` loads the next query block's LSE, dP sum and dO scale ahead of dQ in the backward. With
+`s_acc=1`, the main backward kernel is 1.1 – 2.2% shorter at token counts off multiples of 64. With
+`s_acc=0` it is 0.3 – 1.4% longer; if your calls mostly run `s_acc=0`, which includes the default
+switches, use `261205` ([`reports/loads_early.md`](reports/loads_early.md)).
 
 CUDA 13, CPython ≥ 3.10. Windows: the `win_amd64` wheel of
 `v2.8.3-sm120-hdim64-128-fp16acc-fwdpv-f16in-dq16-qkh-cu132-torch2.12plus` (head dims 64 and 128;

@@ -1,0 +1,189 @@
+diff --git a/csrc/flash_attn/flash_api.cpp b/csrc/flash_attn/flash_api.cpp
+index 102eca1..b45b8ff 100644
+--- a/csrc/flash_attn/flash_api.cpp
++++ b/csrc/flash_attn/flash_api.cpp
+@@ -303,6 +303,15 @@ void set_params_dgrad(Flash_bwd_params &params,
+ }
+ 
+ void run_mha_fwd_fp16acc(Flash_fwd_params &params, cudaStream_t stream, bool fp16acc_s);
++void run_mha_fwd_fp16acc_hdim64(Flash_fwd_params &params, cudaStream_t stream, bool fp16acc_s);
++
++// FLASH_ATTN_FP16ACC_FWD64=1: the fp16 forward at head dim 64 too, under the same modes and the
++// same 1024-key rule on bf16 input. Forward only: the backward at head dim 64 is the stock one,
++// which takes bf16 or fp16 Q, K, V with O of their dtype and reads S in fp32.
++static bool fp16acc_fwd_hdim64() {
++    const char *env = std::getenv("FLASH_ATTN_FP16ACC_FWD64");
++    return env != nullptr && env[0] == '1';
++}
+ 
+ // FLASH_ATTN_FP16ACC_FWD: unset or "pv" = PV in fp16 accumulation, "0" = the bf16 forward,
+ // "all" = PV and S (QK^T in two fp16 accumulators, one per half of the head dim), with the
+@@ -538,7 +547,7 @@ mha_fwd(Tensor &q,         // batch_size x seqlen_q x num_heads x round_multiple
+         p = torch::stable::new_empty(opts, { 0 });
+     }
+ 
+-    const bool fp16acc_fwd_shape = head_size == 128
++    const bool fp16acc_fwd_shape = (head_size == 128 || (head_size == 64 && fp16acc_fwd_hdim64()))
+         && p_dropout == 0.f && !is_causal && window_size_left < 0 && window_size_right < 0
+         && softcap == 0.f && !alibi_slopes_.has_value() && num_heads_k == num_heads
+         && !return_softmax && !seqlenq_ngroups_swapped;
+@@ -588,7 +597,9 @@ mha_fwd(Tensor &q,         // batch_size x seqlen_q x num_heads x round_multiple
+ 
+     if (seqlen_k > 0) {
+         auto stream = current_stream();
+-        if (fp16acc_fwd) {
++        if (fp16acc_fwd && head_size == 64) {
++            run_mha_fwd_fp16acc_hdim64(params, stream, fwd_mode == 2);
++        } else if (fp16acc_fwd) {
+             run_mha_fwd_fp16acc(params, stream, fwd_mode == 2);
+         } else {
+             run_mha_fwd(params, stream);
+diff --git a/csrc/flash_attn/src/flash_fwd_hdim64_fp16acc_sm80.cu b/csrc/flash_attn/src/flash_fwd_hdim64_fp16acc_sm80.cu
+new file mode 100644
+index 0000000..1d12e60
+--- /dev/null
++++ b/csrc/flash_attn/src/flash_fwd_hdim64_fp16acc_sm80.cu
+@@ -0,0 +1,22 @@
++// fp16-accumulate forward at head dim 64: fp16 inputs, no dropout, causal, window, alibi or softcap.
++#include <cstdlib>
++#include "namespace_config.h"
++#include "flash_fwd_launch_template.h"
++
++namespace FLASH_NAMESPACE {
++
++// The 128x64 tile (128x128 spills registers, 128x32 and 64x64 read slower on sm_120). S under
++// fp16acc_s: one fp16 accumulator over the 64 head dims, the span of each half at head dim 128;
++// FLASH_ATTN_FP16ACC_FWD64_S=halves takes two of 32, summed in fp32.
++void run_mha_fwd_fp16acc_hdim64(Flash_fwd_params &params, cudaStream_t stream, bool fp16acc_s) {
++    const char *s_env = std::getenv("FLASH_ATTN_FP16ACC_FWD64_S");
++    if (!fp16acc_s) {
++        run_flash_fwd_fp16acc<Flash_fwd_fp16acc_kernel_traits<64, 128, 64, 4, false>>(params, stream);
++    } else if (s_env != nullptr && s_env[0] == 'h') {
++        run_flash_fwd_fp16acc<Flash_fwd_fp16acc_kernel_traits<64, 128, 64, 4, true, false>>(params, stream);
++    } else {
++        run_flash_fwd_fp16acc<Flash_fwd_fp16acc_kernel_traits<64, 128, 64, 4, true, true>>(params, stream);
++    }
++}
++
++} // namespace FLASH_NAMESPACE
+diff --git a/csrc/flash_attn/src/flash_fwd_kernel.h b/csrc/flash_attn/src/flash_fwd_kernel.h
+index 327248b..a4cdf4f 100644
+--- a/csrc/flash_attn/src/flash_fwd_kernel.h
++++ b/csrc/flash_attn/src/flash_fwd_kernel.h
+@@ -317,7 +317,15 @@ inline __device__ void compute_attn_1rowblock(const Params &params, const int bi
+         }
+         cute::cp_async_fence();
+ 
+-        if constexpr (Kernel_traits::Fp16AccS) {
++        if constexpr (Kernel_traits::Fp16AccSOne) {
++            Tensor acc_s16 = partition_fragment_C(tiled_mma_acc, Shape<Int<kBlockM>, Int<kBlockN>>{});
++            clear(acc_s16);
++            FLASH_NAMESPACE::gemm</*A_in_regs=*/Kernel_traits::Is_Q_in_regs>(
++                acc_s16, tSrQ, tSrK, tSsQ, tSsK, tiled_mma_acc, smem_tiled_copy_Q, smem_tiled_copy_K,
++                smem_thr_copy_Q, smem_thr_copy_K
++            );
++            FLASH_NAMESPACE::add_fp16_accum(acc_s, acc_s16);
++        } else if constexpr (Kernel_traits::Fp16AccS) {
+             Tensor acc_s16 = partition_fragment_C(tiled_mma_acc, Shape<Int<kBlockM>, Int<kBlockN>>{});
+             Tensor acc_s16_hi = partition_fragment_C(tiled_mma_acc, Shape<Int<kBlockM>, Int<kBlockN>>{});
+             clear(acc_s16);
+@@ -403,7 +411,15 @@ inline __device__ void compute_attn_1rowblock(const Params &params, const int bi
+         FLASH_NAMESPACE::copy</*Is_even_MN=*/true, Is_even_K>(gmem_tiled_copy_QKV, tVgV(_, _, _, n_block), tVsV, tKVcKV, tKVpKV);
+         cute::cp_async_fence();
+ 
+-        if constexpr (Kernel_traits::Fp16AccS) {
++        if constexpr (Kernel_traits::Fp16AccSOne) {
++            Tensor acc_s16 = partition_fragment_C(tiled_mma_acc, Shape<Int<kBlockM>, Int<kBlockN>>{});
++            clear(acc_s16);
++            FLASH_NAMESPACE::gemm</*A_in_regs=*/Kernel_traits::Is_Q_in_regs>(
++                acc_s16, tSrQ, tSrK, tSsQ, tSsK, tiled_mma_acc, smem_tiled_copy_Q, smem_tiled_copy_K,
++                smem_thr_copy_Q, smem_thr_copy_K
++            );
++            FLASH_NAMESPACE::add_fp16_accum(acc_s, acc_s16);
++        } else if constexpr (Kernel_traits::Fp16AccS) {
+             Tensor acc_s16 = partition_fragment_C(tiled_mma_acc, Shape<Int<kBlockM>, Int<kBlockN>>{});
+             Tensor acc_s16_hi = partition_fragment_C(tiled_mma_acc, Shape<Int<kBlockM>, Int<kBlockN>>{});
+             clear(acc_s16);
+diff --git a/csrc/flash_attn/src/kernel_traits.h b/csrc/flash_attn/src/kernel_traits.h
+index 3959115..7f29031 100644
+--- a/csrc/flash_attn/src/kernel_traits.h
++++ b/csrc/flash_attn/src/kernel_traits.h
+@@ -78,6 +78,7 @@ struct Flash_fwd_kernel_traits : public Base {
+ 
+     static constexpr bool Fp16AccPV = false;
+     static constexpr bool Fp16AccS = false;
++    static constexpr bool Fp16AccSOne = false;
+     using TiledMmaAcc = TiledMma;
+ 
+     using SmemLayoutAtomQ = decltype(
+@@ -402,12 +403,14 @@ struct Flash_bwd_fp16acc_kernel_traits
+ };
+ 
+ // The fp16 forward kernel with PV accumulated in fp16 inside a tile, and S when Fp16AccS_ (two
+-// fp16 accumulators, one per half of the head dim, summed in fp32).
+-template<int kHeadDim_, int kBlockM_, int kBlockN_, int kNWarps_, bool Fp16AccS_>
++// fp16 accumulators, one per half of the head dim, summed in fp32; with Fp16AccSOne_ one fp16
++// accumulator over the whole head dim).
++template<int kHeadDim_, int kBlockM_, int kBlockN_, int kNWarps_, bool Fp16AccS_, bool Fp16AccSOne_=false>
+ struct Flash_fwd_fp16acc_kernel_traits
+     : public Flash_fwd_kernel_traits<kHeadDim_, kBlockM_, kBlockN_, kNWarps_, false, false, cutlass::half_t> {
+     static constexpr bool Fp16AccPV = true;
+     static constexpr bool Fp16AccS = Fp16AccS_;
++    static constexpr bool Fp16AccSOne = Fp16AccS_ && Fp16AccSOne_;
+     using TiledMmaAcc = TiledMMA<
+         MMA_Atom<SM80_16x8x16_F16F16F16F16_TN>,
+         Layout<Shape<Int<kNWarps_>, _1, _1>>,
+diff --git a/flash_attn/flash_attn_interface.py b/flash_attn/flash_attn_interface.py
+index 257e090..2af4f49 100644
+--- a/flash_attn/flash_attn_interface.py
++++ b/flash_attn/flash_attn_interface.py
+@@ -1675,13 +1675,22 @@ _F16IN_ENABLED = (
+ )
+ 
+ 
++# The fp16 forward at head dim 64 (forward only), read once at import like the switches above.
++_F16IN_FWD64 = os.environ.get("FLASH_ATTN_FP16ACC_FWD64", "")[:1] == "1"
++
++
+ def flash_attn_f16in_takes(q, k, v):
+     """Whether flash_attn_f16in_func takes these inputs: head dim 128 and as many K/V heads as Q
+-    heads, with neither FLASH_ATTN_FP16ACC=0 nor FLASH_ATTN_FP16ACC_FWD=0 set at import."""
+-    return (
+-        _F16IN_ENABLED and q.shape[-1] == 128
+-        and k.shape[-2] == q.shape[-2] and v.shape[-2] == q.shape[-2]
+-    )
++    heads, with neither FLASH_ATTN_FP16ACC=0 nor FLASH_ATTN_FP16ACC_FWD=0 set at import. Head dim
++    64 too when FLASH_ATTN_FP16ACC_FWD64=1 was set at import and the call needs no gradient (the
++    fp16 paths at head dim 64 are the forward's only)."""
++    if not (_F16IN_ENABLED and k.shape[-2] == q.shape[-2] and v.shape[-2] == q.shape[-2]):
++        return False
++    if q.shape[-1] == 64 and _F16IN_FWD64:
++        return not (
++            torch.is_grad_enabled() and (q.requires_grad or k.requires_grad or v.requires_grad)
++        )
++    return q.shape[-1] == 128
+ 
+ 
+ def flash_attn_f16in_func(q, k, v, softmax_scale=None, s_acc=None):
+@@ -1691,6 +1700,9 @@ def flash_attn_f16in_func(q, k, v, softmax_scale=None, s_acc=None):
+     gradients come back in bf16 (autograd casts them to the inputs' dtype). Calls that
+     flash_attn_f16in_takes refuses go to flash_attn_func.
+ 
++    With FLASH_ATTN_FP16ACC_FWD64=1 set at import, a call at head dim 64 that needs no gradient
++    takes the fp16 forward too (inference); one that needs a gradient goes to flash_attn_func.
++
+     s_acc: this call's accumulation of S = QK^T, in its forward and its backward, in place of
+     FLASH_ATTN_FP16ACC_FWD's: 0 = fp32 ("pv"), 1 = fp16 ("all"); None = the environment's. A
+     constant of the caller's graph under torch.compile."""
+diff --git a/setup.py b/setup.py
+index 33d514a..a7f6ef8 100644
+--- a/setup.py
++++ b/setup.py
+@@ -266,6 +266,7 @@ if not SKIP_CUDA_BUILD and not IS_ROCM:
+                 "csrc/flash_attn/src/flash_bwd_hdim256_bf16_causal_sm80.cu",
+                 "csrc/flash_attn/src/flash_bwd_hdim128_fp16acc_sm80.cu",
+                 "csrc/flash_attn/src/flash_fwd_hdim128_fp16acc_sm80.cu",
++                "csrc/flash_attn/src/flash_fwd_hdim64_fp16acc_sm80.cu",
+                 "csrc/flash_attn/src/flash_fwd_split_hdim64_fp16_sm80.cu",
+                 "csrc/flash_attn/src/flash_fwd_split_hdim64_bf16_sm80.cu",
+                 "csrc/flash_attn/src/flash_fwd_split_hdim96_fp16_sm80.cu",

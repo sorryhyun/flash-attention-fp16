@@ -4,7 +4,13 @@ The README's error figures hold for the shapes and value ranges of MOSS-Image an
 QK-norm. Other models can fall outside them.
 
 - **Head dims.** A head dim from 33 to 128 or 193 to 256 runs on the next built size (FA2 pads it);
-  any other raises, as does dropout. Head dims 64, 96 and 256 run the stock kernels.
+  any other raises, as does dropout. Head dims 64, 96 and 256 run the stock kernels; head dim 64
+  exactly takes the fp16 forward under `FLASH_ATTN_FP16ACC_FWD64=1`.
+- **The fp16 forward at head dim 64.** Forward only: a backward at head dim 64 is the stock one,
+  with S on fp32 accumulation whatever the forward's was, on Q, K, V and O of one dtype. Under
+  `all` / `s_acc=1` S is one fp16 accumulator over the 64 head dims, so its error follows the raw
+  logit as at head dim 128; it was read on DeFormer-M, whose QK-norm gains bound |q·k| by 226
+  ([`reports/hdim64_fwd.md`](../reports/hdim64_fwd.md)).
 - **Range.** Q, K and V are cast to fp16 with no check. An element past ±65504 gives a non-finite O,
   dQ and dK. MOSS-Image peaks at |V| 304 and |Q|, |K| 77.
 - **dS underflow.** dS is stored in fp16 with no gain. When dP is small (small V, or query rows

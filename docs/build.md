@@ -25,6 +25,7 @@ python smoke.py <folder the wheel was unpacked to>
 | `s_acc.patch` | `flash_attn_f16in_func(..., s_acc=)`: S's accumulation per call, a trailing `int s_acc=-1` on the `fwd` and `bwd` schemas |
 | `dotile.patch` | dO divided by its max over each 64-row block of queries, taken inside the pre-kernel, in place of one max per (batch, head) from a kernel of its own; the default on the fp16 `dq_accum`, `FLASH_ATTN_FP16ACC_DOTILE=0` for the scale per head |
 | `loads_early.patch` | on the kernels with the dO scale per 64 rows, the next m block's LSE, dP sum and dO scale loaded right after the barrier before sdO is reused, ahead of dQ, in place of after dQ's reductions |
+| `hdim64_fwd.patch` | the fp16 forward at head dim 64 behind `FLASH_ATTN_FP16ACC_FWD64=1`, on the 128×64 tile: PV in fp16, and S in one fp16 accumulator over the 64 head dims under `all` / `s_acc=1` (`FLASH_ATTN_FP16ACC_FWD64_S=halves`: two of 32); `flash_attn_f16in_takes` at head dim 64 on calls without a gradient. Forward only |
 
 The wheel's local version is `sm120.<yymmdd>` (`LOCAL_VERSION`), and the release tag is that date.
 
@@ -45,7 +46,7 @@ A persistent tree whose first commit is the shipped build, so the new patch is i
 HERE=$PWD; W=/path/to/work; PY=/path/to/.venv/bin/python
 tar -xzf flash_attn-2.8.3.tar.gz -C $W && cd $W/flash_attn-2.8.3     # the sdist build.sh downloads
 for p in sm120 fp16acc hdim64 fwd_fp16acc stable_abi f16in hdim96 hdim256 dq16 dq16_shift \
-    qk_halves s_acc dotile loads_early; do
+    qk_halves s_acc dotile loads_early hdim64_fwd; do
   patch -p1 -s < $HERE/patches/$p.patch; done
 git init -q . && git add -A && git commit -qm "shipped patches"
 # edit csrc/flash_attn/, then:

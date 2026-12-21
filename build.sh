@@ -23,9 +23,10 @@ patch -p1 < "$HERE/patches/qk_halves.patch"
 patch -p1 < "$HERE/patches/s_acc.patch"
 patch -p1 < "$HERE/patches/dotile.patch"
 patch -p1 < "$HERE/patches/loads_early.patch"
+patch -p1 < "$HERE/patches/hdim64_fwd.patch"
 TARGET=${TORCH_TARGET:-2.12}
 FLASH_ATTN_CUDA_ARCHS=120 FLASH_ATTENTION_FORCE_BUILD=TRUE BUILD_TARGET=cuda MAX_JOBS=${MAX_JOBS:-6} \
   FLASH_ATTN_TORCH_TARGET=$TARGET \
-  FLASH_ATTN_LOCAL_VERSION=${LOCAL_VERSION:-sm120.261212} \
+  FLASH_ATTN_LOCAL_VERSION=${LOCAL_VERSION:-sm120.261221} \
   "$PY" setup.py bdist_wheel
 ls -la "$PWD"/dist/*.whl

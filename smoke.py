@@ -1,7 +1,8 @@
 """Runs an unpacked wheel on an sm_120 card: head dims 64, 72 (the 96 kernel), 128 and 256 give
 finite gradients, 72 and 256 (causal, GQA, varlen) match SDPA, the fp16acc forward is on by default
 above 1024 keys, the fp16 dQ accumulator is the default and its two switches take, `s_acc` picks S's
-forward per call, the dO scale per 64-row block is the default, 160 raises.
+forward per call, the dO scale per 64-row block is the default, FLASH_ATTN_FP16ACC_FWD64=1 opens
+the fp16 forward at head dim 64, 160 raises.
 
     python smoke.py <folder the wheel was unpacked to>
 """
@@ -191,6 +192,34 @@ print(
     f"{err['0']:.4f} under FLASH_ATTN_FP16ACC_DOTILE=0"
 )
 assert err[None] < err["0"], "the default did not take the per-block dO scale"
+
+# The fp16 forward at head dim 64 runs only under FLASH_ATTN_FP16ACC_FWD64=1 (read on each call),
+# with S on fp32 (pv), in one fp16 accumulator (all) or in two (FLASH_ATTN_FP16ACC_FWD64_S=halves)
+def fwd64(**env):
+    for name in ("FWD64", "FWD", "FWD64_S"):
+        os.environ.pop(f"FLASH_ATTN_FP16ACC_{name}", None)
+    for name, value in env.items():
+        os.environ[f"FLASH_ATTN_FP16ACC_{name}"] = value
+    torch.manual_seed(0)
+    q, k, v = (torch.randn(2, 2088, 12, 64, device="cuda", dtype=torch.bfloat16) for _ in range(3))
+    out = flash_attn_func(q, k, v).float()
+    ref = torch.nn.functional.scaled_dot_product_attention(
+        *(t.float().transpose(1, 2) for t in (q, k, v))
+    ).transpose(1, 2)
+    return out, ((out - ref).norm() / ref.norm()).item()
+
+
+stock64, stock64_err = fwd64()
+assert torch.equal(fwd64(FWD="all")[0], stock64), "head dim 64 left the stock forward unasked"
+seen = [stock64]
+for env in ({}, {"FWD": "all"}, {"FWD": "all", "FWD64_S": "halves"}):
+    out, err = fwd64(FWD64="1", **env)
+    assert out.isfinite().all(), "non-finite fp16 forward at head dim 64"
+    assert not any(torch.equal(out, other) for other in seen), f"{env} took another arm's forward"
+    seen.append(out)
+    print(f"head dim 64 forward, FWD64=1 {env or 'pv'}: {err:.4f} from fp32 SDPA (stock {stock64_err:.4f})")
+    assert err < 2 * stock64_err
+fwd64()
 
 try:
     grads(16, 160)

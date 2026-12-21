@@ -81,6 +81,9 @@ stems and the three segments:
 | one accumulator | 6.24e-3 | 0.95 – 1.09x |
 | two of 32 | 6.20e-3 | 0.95 – 1.04x |
 
+- Two more runs of the three arms, SDPA / one accumulator / two of 32, seconds per segment: 2.217 /
+  2.000 / 2.024 on the development build (1 round) and 2.226 / 2.009 / 2.024 on the wheel installed
+  in the web UI's venv (3 rounds).
 - The one-accumulator arm is 6.81e-3 from the SDPA arm.
 - Three stems (drums, bass, vocals) hold 93% of the track's energy. Two stems hold under 0.01%
   and read 0.66 from fp32 in every arm.
@@ -114,7 +117,8 @@ A release's cell is the mean of its two runs. The wheel's `smoke.py` passes.
   more than half of the gain (1.21x). A caller gets the full gain when Q and K come out of their
   producer in fp16, as a compiled norm + RoPE kernel does.
 - **One accumulator.** On DeFormer-M the stems under one accumulator are as far from fp32 as
-  SDPA's own bf16 stems are, and one accumulator is 1.9% of a segment faster than two. On
+  SDPA's own bf16 stems are, and one accumulator is 0.7 – 1.9% of a segment faster than two over
+  the three runs. On
   synthetic RMS-normed inputs one accumulator reads 1.10x the stock error and two read 0.95x, so
   a model with larger logits than DeFormer-M's has the `halves` switch.
 - **The tile.** 128×128 spills registers once the fp16 accumulators are added, and 128×32 has

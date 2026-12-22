@@ -59,7 +59,8 @@ gh run download <run id> -D wheels
 ## Windows
 
 On Windows `build.sh` runs in Git Bash and adds `patches/windows.patch` (host C++20, `_USE_MATH_DEFINES`, `/Zc:preprocessor`
-for CUDA 13.2's CCCL, an exported `PyInit`) and sets `DISTUTILS_USE_SDK=1` and `VSLANG=1033`; it needs MSVC 2022's environment (`vcvars64`).
+for CUDA 13.2's CCCL, an exported `PyInit`, and NVIDIA/cutlass#3198 in `cute/stride.hpp`, without which
+MSVC stops with `C3545` from CUDA 13.4 on) and sets `DISTUTILS_USE_SDK=1` and `VSLANG=1033`; it needs MSVC 2022's environment (`vcvars64`).
 Build from a console: torch decodes `cl`'s version banner with the OEM code
 page, which fails on localized output or with no console attached.
 

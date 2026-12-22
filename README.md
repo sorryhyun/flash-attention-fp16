@@ -11,7 +11,7 @@ and 256; the fp16 paths run at head dim 128, and the fp16 forward at head dim 64
   fp32, in the forward and the backward;
 - `flash_attn_f16in_func`: takes the caller's fp16 Q, K and V, so under `torch.compile` the casts
   fuse into the kernel that wrote them; its `s_acc` picks QKᵀ's accumulation per call;
-- its `out_dtype=torch.float16` (on main, after `261221`): O written in fp16 in place of bf16, for a
+- its `out_dtype=torch.float16` (from `261222`): O written in fp16 in place of bf16, for a
   model whose body runs in fp16 ([`reports/f16out.md`](reports/f16out.md));
 - `FLASH_ATTN_FP16ACC_FWD64=1`: the fp16 forward at head dim 64 too, for inference (no fp16
   backward there).
@@ -19,9 +19,13 @@ and 256; the fp16 paths run at head dim 128, and the fp16 forward at head dim 64
 ## Install
 
 ```bash
-gh release download 261221 -R sorryhyun/flash-attention-fp16 -p '*linux_x86_64.whl'
+gh release download 261222 -R sorryhyun/flash-attention-fp16 -p '*sm120*linux_x86_64.whl'   # Windows: '*sm120*win_amd64.whl'
 uv pip install --no-deps --force-reinstall ./flash_attn-*.whl
 ```
+
+`261222` adds `out_dtype=torch.float16`, Windows wheels with every patch, and `sm80` wheels for RTX 30
+and 40-series cards. The Windows and `sm80` wheels load on a runner without a GPU and have run on no
+card.
 
 `261221` adds the fp16 forward at head dim 64 behind `FLASH_ATTN_FP16ACC_FWD64=1`
 ([`reports/hdim64_fwd.md`](reports/hdim64_fwd.md)); with the variable unset every call runs as on
@@ -32,9 +36,7 @@ uv pip install --no-deps --force-reinstall ./flash_attn-*.whl
 `s_acc=0` it is 0.3 – 1.4% longer; if your calls mostly run `s_acc=0`, which includes the default
 switches, use `261205` ([`reports/loads_early.md`](reports/loads_early.md)).
 
-CUDA 13, CPython ≥ 3.10. Windows: the `win_amd64` wheel of
-`v2.8.3-sm120-hdim64-128-fp16acc-fwdpv-f16in-dq16-qkh-cu132-torch2.12plus` (head dims 64 and 128;
-the build of 2026-12-02, with one dO scale per head).
+CUDA 13, CPython ≥ 3.10.
 
 ## Error
 

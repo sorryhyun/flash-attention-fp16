@@ -1,6 +1,6 @@
 # flash-attention-fp16
 
-FlashAttention 2.8.3 for RTX 50-series cards (sm_120), with fp16 accumulation in attention, built
+FlashAttention 2.8.3 for consumer cards (sm_80 and sm_120), with fp16 accumulation in attention, built
 for Anima and MOSS-Image. One wheel for every torch from 2.12 up (stable ABI), head dims 64, 96, 128
 and 256; the fp16 paths run at head dim 128, and the fp16 forward at head dim 64 on request.
 

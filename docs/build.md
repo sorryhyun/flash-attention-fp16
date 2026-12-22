@@ -47,7 +47,7 @@ gh workflow run wheels.yml               # -f os=linux or -f os=windows for two 
 gh run download <run id> -D wheels
 ```
 
-- `ci/cuda.py` fetches the few parts of the CUDA toolkit the build uses (0.1 GB) from NVIDIA's
+- `ci/get_cuda.py` fetches the few parts of the CUDA toolkit the build uses (0.1 GB) from NVIDIA's
   redistributable archives. The Linux wheel is built on Ubuntu 22.04, whose glibc is the oldest it
   loads on.
 - The runners have no GPU. A job ends with `ci/check_wheel.py`: the wheel loads and its ops have

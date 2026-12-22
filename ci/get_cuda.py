@@ -1,6 +1,6 @@
 """Downloads the parts of the CUDA toolkit the wheel's build needs (about 0.1 GB) into one folder.
 
-    python ci/cuda.py <version, e.g. 13.5.1> <folder>
+    python ci/get_cuda.py <version, e.g. 13.5.1> <folder>
 
 From NVIDIA's redistributable archives, each checked against the sha256 in the version's manifest.
 """

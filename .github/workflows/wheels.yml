@@ -74,7 +74,7 @@ jobs:
         uses: ilammy/msvc-dev-cmd@v1
       - name: CUDA ${{ env.CUDA }}
         run: |
-          python ci/cuda.py "$CUDA" "$RUNNER_TEMP/cuda"
+          python ci/get_cuda.py "$CUDA" "$RUNNER_TEMP/cuda"
           home=$(python -c "import os, sys; print(os.path.abspath(sys.argv[1]))" "$RUNNER_TEMP/cuda")
           echo "CUDA_HOME=$home" >> "$GITHUB_ENV"
           echo "CUDA_PATH=$home" >> "$GITHUB_ENV"

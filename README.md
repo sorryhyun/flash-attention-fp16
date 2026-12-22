@@ -11,6 +11,8 @@ and 256; the fp16 paths run at head dim 128, and the fp16 forward at head dim 64
   fp32, in the forward and the backward;
 - `flash_attn_f16in_func`: takes the caller's fp16 Q, K and V, so under `torch.compile` the casts
   fuse into the kernel that wrote them; its `s_acc` picks QKᵀ's accumulation per call;
+- its `out_dtype=torch.float16` (on main, after `261221`): O written in fp16 in place of bf16, for a
+  model whose body runs in fp16 ([`reports/f16out.md`](reports/f16out.md));
 - `FLASH_ATTN_FP16ACC_FWD64=1`: the fp16 forward at head dim 64 too, for inference (no fp16
   backward there).
 

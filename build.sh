@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Usage: [ARCH=80] [OUT=<folder>] build.sh <python with torch 2.12 or later>
+# Usage: [ARCH=80] [OUT=<folder>] [WORK=<empty folder>] build.sh <python with torch 2.12 or later>
 # (nvcc on PATH, CUDA_HOME set, ninja installed; on Windows from Git Bash with MSVC's environment)
 # ARCH=120: RTX 50-series. ARCH=80: the sm_80 code that sm_86 / sm_89 cards run, RTX 30 / 40-series.
 # Each cicc takes up to 6 GB, so keep MAX_JOBS at 6 on a 64 GB box.
@@ -8,10 +8,11 @@ PY=${1:?python}
 ARCH=${ARCH:-120}
 VERSION=${VERSION:-261222}
 HERE=$(cd "$(dirname "$0")" && pwd)
-WORK=$(mktemp -d)
+WORK=${WORK:-$(mktemp -d)}
+mkdir -p "$WORK"
 PATCHES=(sm120 fp16acc hdim64 fwd_fp16acc stable_abi f16in hdim96 hdim256 dq16 dq16_shift
   qk_halves s_acc dotile loads_early hdim64_fwd f16out)
-if [[ ${OSTYPE:-} == msys* ]]; then
+if [[ $("$PY" -c "import sys; print(sys.platform)") == win32* ]]; then
   PATCHES+=(windows)
   export DISTUTILS_USE_SDK=1 VSLANG=1033
   PATH="$(dirname "$(command -v cl)"):$PATH"  # MSVC's link.exe ahead of Git's /usr/bin/link.exe

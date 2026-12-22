@@ -9,6 +9,11 @@ on:
       version:
         description: "Date in the wheel's version (yymmdd); empty = build.sh's default"
         default: ""
+      os:
+        description: "Which wheels to build"
+        type: choice
+        options: [all, linux, windows]
+        default: all
 
 permissions:
   contents: read
@@ -25,7 +30,7 @@ jobs:
       fail-fast: false
       matrix:
         # 22.04: its glibc (2.35) is the oldest one the Linux wheel then loads on
-        os: [ubuntu-22.04, windows-2022]
+        os: ${{ fromJSON(inputs.os == 'linux' && '["ubuntu-22.04"]' || inputs.os == 'windows' && '["windows-2022"]' || '["ubuntu-22.04", "windows-2022"]') }}
         arch: [80, 120]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 355
@@ -83,10 +88,13 @@ jobs:
       - name: Build
         env:
           ARCH: ${{ matrix.arch }}
-          OUT: ${{ github.workspace }}/wheels
         run: |
           nvcc --version
           export PYTORCH_NVCC="ccache nvcc"
+          # a fixed folder: the compiler cache keys on the sources' paths
+          WORK="$RUNNER_TEMP/fa2"
+          if [[ "$RUNNER_OS" == Windows ]]; then WORK=$(cygpath -u "$WORK"); fi
+          export WORK OUT="$PWD/wheels"
           if [[ -n "${{ inputs.version }}" ]]; then export VERSION="${{ inputs.version }}"; fi
           ./build.sh python
           ccache --show-stats

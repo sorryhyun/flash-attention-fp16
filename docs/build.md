@@ -43,7 +43,7 @@ Each `cicc` takes up to 6 GB: `MAX_JOBS=6` on a 64 GB box.
 wheel, and keeps each as an artifact of the run. It is started by hand:
 
 ```bash
-gh workflow run wheels.yml
+gh workflow run wheels.yml               # -f os=linux or -f os=windows for two of them
 gh run download <run id> -D wheels
 ```
 

@@ -1,0 +1,286 @@
+diff --git a/csrc/flash_attn/flash_api.cpp b/csrc/flash_attn/flash_api.cpp
+index b45b8ff..e7c6aa0 100644
+--- a/csrc/flash_attn/flash_api.cpp
++++ b/csrc/flash_attn/flash_api.cpp
+@@ -302,8 +302,8 @@ void set_params_dgrad(Flash_bwd_params &params,
+     params.deterministic = deterministic;
+ }
+ 
+-void run_mha_fwd_fp16acc(Flash_fwd_params &params, cudaStream_t stream, bool fp16acc_s);
+-void run_mha_fwd_fp16acc_hdim64(Flash_fwd_params &params, cudaStream_t stream, bool fp16acc_s);
++void run_mha_fwd_fp16acc(Flash_fwd_params &params, cudaStream_t stream, bool fp16acc_s, bool fp16_out);
++void run_mha_fwd_fp16acc_hdim64(Flash_fwd_params &params, cudaStream_t stream, bool fp16acc_s, bool fp16_out);
+ 
+ // FLASH_ATTN_FP16ACC_FWD64=1: the fp16 forward at head dim 64 too, under the same modes and the
+ // same 1024-key rule on bf16 input. Forward only: the backward at head dim 64 is the stock one,
+@@ -452,7 +452,8 @@ mha_fwd(Tensor &q,         // batch_size x seqlen_q x num_heads x round_multiple
+         int window_size_right,
+         const float softcap,
+         const bool return_softmax,
+-        const int s_acc) {
++        const int s_acc,
++        const bool fp16_out) {
+     STD_TORCH_CHECK(p_dropout == 0.f, "this FlashAttention build does not support dropout");
+ 
+     // Otherwise the kernel will be launched from cuda:0 device
+@@ -469,9 +470,13 @@ mha_fwd(Tensor &q,         // batch_size x seqlen_q x num_heads x round_multiple
+     STD_TORCH_CHECK(v.scalar_type() == q_dtype, "query and value must have the same dtype");
+     // fp16 q, k, v with a bf16 out_: the caller made the fp16 copies, and the PV fp16acc forward
+     // takes them as they are and writes bf16 O (any key count; FLASH_ATTN_FP16ACC_FWD=all also
+-    // accumulates S in fp16).
++    // accumulates S in fp16). fp16_out asks the same forward for fp16 O into an fp16 out_; without
++    // it fp16 q, k, v with an fp16 out_ is the stock fp16 forward.
++    STD_TORCH_CHECK(!fp16_out || (q_dtype == ScalarType::Half && out_.has_value()
++                                  && out_.value().scalar_type() == ScalarType::Half),
++                    "fp16_out takes fp16 q, k, v and an fp16 out");
+     const bool fp16_in = q_dtype == ScalarType::Half && out_.has_value()
+-        && out_.value().scalar_type() == ScalarType::BFloat16;
++        && (fp16_out || out_.value().scalar_type() == ScalarType::BFloat16);
+ 
+     CHECK_DEVICE(q); CHECK_DEVICE(k); CHECK_DEVICE(v);
+ 
+@@ -552,7 +557,7 @@ mha_fwd(Tensor &q,         // batch_size x seqlen_q x num_heads x round_multiple
+         && softcap == 0.f && !alibi_slopes_.has_value() && num_heads_k == num_heads
+         && !return_softmax && !seqlenq_ngroups_swapped;
+     STD_TORCH_CHECK(!fp16_in || fp16acc_fwd_shape,
+-                    "fp16 q, k, v with a bf16 out is the fp16acc forward's input; this call cannot take it");
++                    "fp16 q, k, v with a bf16 out (or fp16_out) is the fp16acc forward's input; this call cannot take it");
+     const int fwd_mode = fp16acc_fwd_mode(seqlen_k, fp16_in, s_acc);
+     const bool fp16acc_fwd = fwd_mode > 0 && (q_dtype == ScalarType::BFloat16 || fp16_in)
+         && fp16acc_fwd_shape;
+@@ -598,9 +603,9 @@ mha_fwd(Tensor &q,         // batch_size x seqlen_q x num_heads x round_multiple
+     if (seqlen_k > 0) {
+         auto stream = current_stream();
+         if (fp16acc_fwd && head_size == 64) {
+-            run_mha_fwd_fp16acc_hdim64(params, stream, fwd_mode == 2);
++            run_mha_fwd_fp16acc_hdim64(params, stream, fwd_mode == 2, fp16_out);
+         } else if (fp16acc_fwd) {
+-            run_mha_fwd_fp16acc(params, stream, fwd_mode == 2);
++            run_mha_fwd_fp16acc(params, stream, fwd_mode == 2, fp16_out);
+         } else {
+             run_mha_fwd(params, stream);
+         }
+@@ -1630,9 +1635,10 @@ void boxed_mha_fwd(StableIValue* stack, uint64_t /*num_args*/, uint64_t /*num_ou
+     const auto softcap = to<double>(stack[10]);
+     const auto return_softmax = to<bool>(stack[11]);
+     const auto s_acc = to<int64_t>(stack[13]);
++    const auto fp16_out = to<bool>(stack[14]);
+     put_outputs(stack, FLASH_NAMESPACE::mha_fwd(
+         q, k, v, out, alibi_slopes, p_dropout, softmax_scale, is_causal,
+-        window_size_left, window_size_right, softcap, return_softmax, s_acc));
++        window_size_left, window_size_right, softcap, return_softmax, s_acc, fp16_out));
+ }
+ 
+ void boxed_mha_varlen_fwd(StableIValue* stack, uint64_t /*num_args*/, uint64_t /*num_outputs*/) {
+@@ -1753,7 +1759,7 @@ STABLE_TORCH_LIBRARY(flash_attn_2, m) {
+     m.def("fwd(Tensor q, Tensor k, Tensor v, Tensor(out!)? out, Tensor? alibi_slopes, "
+           "float p_dropout, float softmax_scale, bool is_causal, int window_size_left, "
+           "int window_size_right, float softcap, bool return_softmax, Tensor? gen, "
+-          "int s_acc=-1) -> (Tensor(out!), Tensor, Tensor, Tensor)");
++          "int s_acc=-1, bool fp16_out=False) -> (Tensor(out!), Tensor, Tensor, Tensor)");
+     m.def("varlen_fwd(Tensor q, Tensor k, Tensor v, Tensor(out!)? out, Tensor cu_seqlens_q, "
+           "Tensor cu_seqlens_k, Tensor? seqused_k, Tensor? leftpad_k, Tensor? block_table, "
+           "Tensor? alibi_slopes, int max_seqlen_q, int max_seqlen_k, float p_dropout, "
+diff --git a/csrc/flash_attn/src/flash_fwd_hdim128_fp16acc_sm80.cu b/csrc/flash_attn/src/flash_fwd_hdim128_fp16acc_sm80.cu
+index 3416c9a..6361fb5 100644
+--- a/csrc/flash_attn/src/flash_fwd_hdim128_fp16acc_sm80.cu
++++ b/csrc/flash_attn/src/flash_fwd_hdim128_fp16acc_sm80.cu
+@@ -4,12 +4,15 @@
+ 
+ namespace FLASH_NAMESPACE {
+ 
+-void run_mha_fwd_fp16acc(Flash_fwd_params &params, cudaStream_t stream, bool fp16acc_s) {
+-    if (fp16acc_s) {
+-        run_flash_fwd_fp16acc<Flash_fwd_fp16acc_kernel_traits<128, 128, 32, 4, true>>(params, stream);
+-    } else {
+-        run_flash_fwd_fp16acc<Flash_fwd_fp16acc_kernel_traits<128, 128, 32, 4, false>>(params, stream);
+-    }
++// fp16_out: O in fp16 in place of bf16.
++void run_mha_fwd_fp16acc(Flash_fwd_params &params, cudaStream_t stream, bool fp16acc_s, bool fp16_out) {
++    BOOL_SWITCH(fp16_out, Fp16Out, [&] {
++        if (fp16acc_s) {
++            run_flash_fwd_fp16acc<Flash_fwd_fp16acc_kernel_traits<128, 128, 32, 4, true, false, Fp16Out>>(params, stream);
++        } else {
++            run_flash_fwd_fp16acc<Flash_fwd_fp16acc_kernel_traits<128, 128, 32, 4, false, false, Fp16Out>>(params, stream);
++        }
++    });
+ }
+ 
+ } // namespace FLASH_NAMESPACE
+diff --git a/csrc/flash_attn/src/flash_fwd_hdim64_fp16acc_sm80.cu b/csrc/flash_attn/src/flash_fwd_hdim64_fp16acc_sm80.cu
+index 1d12e60..6160e73 100644
+--- a/csrc/flash_attn/src/flash_fwd_hdim64_fp16acc_sm80.cu
++++ b/csrc/flash_attn/src/flash_fwd_hdim64_fp16acc_sm80.cu
+@@ -7,16 +7,19 @@ namespace FLASH_NAMESPACE {
+ 
+ // The 128x64 tile (128x128 spills registers, 128x32 and 64x64 read slower on sm_120). S under
+ // fp16acc_s: one fp16 accumulator over the 64 head dims, the span of each half at head dim 128;
+-// FLASH_ATTN_FP16ACC_FWD64_S=halves takes two of 32, summed in fp32.
+-void run_mha_fwd_fp16acc_hdim64(Flash_fwd_params &params, cudaStream_t stream, bool fp16acc_s) {
++// FLASH_ATTN_FP16ACC_FWD64_S=halves takes two of 32, summed in fp32. fp16_out: O in fp16 in
++// place of bf16.
++void run_mha_fwd_fp16acc_hdim64(Flash_fwd_params &params, cudaStream_t stream, bool fp16acc_s, bool fp16_out) {
+     const char *s_env = std::getenv("FLASH_ATTN_FP16ACC_FWD64_S");
+-    if (!fp16acc_s) {
+-        run_flash_fwd_fp16acc<Flash_fwd_fp16acc_kernel_traits<64, 128, 64, 4, false>>(params, stream);
+-    } else if (s_env != nullptr && s_env[0] == 'h') {
+-        run_flash_fwd_fp16acc<Flash_fwd_fp16acc_kernel_traits<64, 128, 64, 4, true, false>>(params, stream);
+-    } else {
+-        run_flash_fwd_fp16acc<Flash_fwd_fp16acc_kernel_traits<64, 128, 64, 4, true, true>>(params, stream);
+-    }
++    BOOL_SWITCH(fp16_out, Fp16Out, [&] {
++        if (!fp16acc_s) {
++            run_flash_fwd_fp16acc<Flash_fwd_fp16acc_kernel_traits<64, 128, 64, 4, false, false, Fp16Out>>(params, stream);
++        } else if (s_env != nullptr && s_env[0] == 'h') {
++            run_flash_fwd_fp16acc<Flash_fwd_fp16acc_kernel_traits<64, 128, 64, 4, true, false, Fp16Out>>(params, stream);
++        } else {
++            run_flash_fwd_fp16acc<Flash_fwd_fp16acc_kernel_traits<64, 128, 64, 4, true, true, Fp16Out>>(params, stream);
++        }
++    });
+ }
+ 
+ } // namespace FLASH_NAMESPACE
+diff --git a/csrc/flash_attn/src/flash_fwd_kernel.h b/csrc/flash_attn/src/flash_fwd_kernel.h
+index a4cdf4f..8451875 100644
+--- a/csrc/flash_attn/src/flash_fwd_kernel.h
++++ b/csrc/flash_attn/src/flash_fwd_kernel.h
+@@ -488,7 +488,7 @@ inline __device__ void compute_attn_1rowblock(const Params &params, const int bi
+     Tensor lse = softmax.template normalize_softmax_lse<Is_dropout>(acc_o, params.scale_softmax, params.rp_dropout);
+ 
+     // Convert acc_o from fp32 to fp16/bf16
+-    using ElementOut = std::conditional_t<Kernel_traits::Fp16AccPV, cutlass::bfloat16_t, Element>;
++    using ElementOut = std::conditional_t<Kernel_traits::Fp16AccPV && !Kernel_traits::Fp16Out, cutlass::bfloat16_t, Element>;
+     Tensor rO = FLASH_NAMESPACE::convert_type_bits<ElementOut, Element>(acc_o);
+     Tensor sO = make_tensor(sQ.data(), typename Kernel_traits::SmemLayoutO{});    // (SMEM_M,SMEM_N)
+     // Partition sO to match the accumulator partitioning
+diff --git a/csrc/flash_attn/src/kernel_traits.h b/csrc/flash_attn/src/kernel_traits.h
+index 7f29031..21c0f99 100644
+--- a/csrc/flash_attn/src/kernel_traits.h
++++ b/csrc/flash_attn/src/kernel_traits.h
+@@ -79,6 +79,7 @@ struct Flash_fwd_kernel_traits : public Base {
+     static constexpr bool Fp16AccPV = false;
+     static constexpr bool Fp16AccS = false;
+     static constexpr bool Fp16AccSOne = false;
++    static constexpr bool Fp16Out = false;
+     using TiledMmaAcc = TiledMma;
+ 
+     using SmemLayoutAtomQ = decltype(
+@@ -404,13 +405,14 @@ struct Flash_bwd_fp16acc_kernel_traits
+ 
+ // The fp16 forward kernel with PV accumulated in fp16 inside a tile, and S when Fp16AccS_ (two
+ // fp16 accumulators, one per half of the head dim, summed in fp32; with Fp16AccSOne_ one fp16
+-// accumulator over the whole head dim).
+-template<int kHeadDim_, int kBlockM_, int kBlockN_, int kNWarps_, bool Fp16AccS_, bool Fp16AccSOne_=false>
++// accumulator over the whole head dim). O is written in bf16, in fp16 with Fp16Out_.
++template<int kHeadDim_, int kBlockM_, int kBlockN_, int kNWarps_, bool Fp16AccS_, bool Fp16AccSOne_=false, bool Fp16Out_=false>
+ struct Flash_fwd_fp16acc_kernel_traits
+     : public Flash_fwd_kernel_traits<kHeadDim_, kBlockM_, kBlockN_, kNWarps_, false, false, cutlass::half_t> {
+     static constexpr bool Fp16AccPV = true;
+     static constexpr bool Fp16AccS = Fp16AccS_;
+     static constexpr bool Fp16AccSOne = Fp16AccS_ && Fp16AccSOne_;
++    static constexpr bool Fp16Out = Fp16Out_;
+     using TiledMmaAcc = TiledMMA<
+         MMA_Atom<SM80_16x8x16_F16F16F16F16_TN>,
+         Layout<Shape<Int<kNWarps_>, _1, _1>>,
+diff --git a/flash_attn/flash_attn_interface.py b/flash_attn/flash_attn_interface.py
+index 2af4f49..e6f99ef 100644
+--- a/flash_attn/flash_attn_interface.py
++++ b/flash_attn/flash_attn_interface.py
+@@ -1612,26 +1612,28 @@ def flash_attn_with_kvcache(
+ 
+ 
+ # fp16-input forward (this build): the caller's fp16 Q, K, V go to the PV fp16acc forward as they
+-# are, O comes back in bf16, and the backward takes the same fp16 tensors. The op returns only what
++# are, O comes back in bf16 (fp16 with fp16_out), and the backward takes the same fp16 tensors. The op returns only what
+ # the backward reads: torch's activation-budget partitioner prices a node at the sum of its outputs.
+ @_torch_custom_op_wrapper("flash_attn::_flash_attn_forward_f16in", mutates_args=(), device_types="cuda")
+ def _flash_attn_forward_f16in(
+-    q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, softmax_scale: float, s_acc: int = -1
++    q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, softmax_scale: float, s_acc: int = -1,
++    fp16_out: bool = False,
+ ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+     q, k, v = [maybe_contiguous(x) for x in (q, k, v)]
+-    out = torch.empty_like(q, dtype=torch.bfloat16)
++    out = torch.empty_like(q, dtype=torch.float16 if fp16_out else torch.bfloat16)
+     out, softmax_lse, _, rng_state = flash_attn_gpu.fwd(
+-        q, k, v, out, None, 0.0, softmax_scale, False, -1, -1, 0.0, False, None, s_acc
++        q, k, v, out, None, 0.0, softmax_scale, False, -1, -1, 0.0, False, None, s_acc, fp16_out
+     )
+     return out, softmax_lse, rng_state
+ 
+ 
+ @_torch_register_fake_wrapper("flash_attn::_flash_attn_forward_f16in")
+ def _flash_attn_forward_f16in_fake(
+-    q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, softmax_scale: float, s_acc: int = -1
++    q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, softmax_scale: float, s_acc: int = -1,
++    fp16_out: bool = False,
+ ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+     batch_size, seqlen_q, num_heads, _ = q.shape
+-    out = torch.empty_like(q, dtype=torch.bfloat16)
++    out = torch.empty_like(q, dtype=torch.float16 if fp16_out else torch.bfloat16)
+     softmax_lse = torch.empty((batch_size, num_heads, seqlen_q), dtype=torch.float32, device=q.device)
+     rng_state = torch.empty((2,), dtype=torch.int64, device=q.device)
+     return out, softmax_lse, rng_state
+@@ -1645,11 +1647,11 @@ else:
+ 
+ class FlashAttnF16inFunc(torch.autograd.Function):
+     @staticmethod
+-    def forward(ctx, q, k, v, softmax_scale, s_acc):
++    def forward(ctx, q, k, v, softmax_scale, s_acc, fp16_out):
+         # Under torch.compile this forward is traced, so the casts fuse into whatever made q, k, v.
+         q16, k16, v16 = (x.to(torch.float16) for x in (q, k, v))
+         out, softmax_lse, rng_state = _wrapped_flash_attn_forward_f16in(
+-            q16, k16, v16, softmax_scale, s_acc
++            q16, k16, v16, softmax_scale, s_acc, fp16_out
+         )
+         ctx.save_for_backward(q16, k16, v16, out, softmax_lse, rng_state)
+         ctx.softmax_scale = softmax_scale
+@@ -1659,13 +1661,15 @@ class FlashAttnF16inFunc(torch.autograd.Function):
+     @staticmethod
+     def backward(ctx, dout):
+         q16, k16, v16, out, softmax_lse, rng_state = ctx.saved_tensors
++        # The backward kernel reads O and dO in bf16: a cast only after a forward with fp16 O.
++        out, dout = out.to(torch.bfloat16), dout.to(torch.bfloat16)
+         dq, dk, dv = (torch.empty_like(x, dtype=out.dtype) for x in (q16, k16, v16))
+         _wrapped_flash_attn_backward(
+             dout, q16, k16, v16, out, softmax_lse, dq, dk, dv,
+             0.0, ctx.softmax_scale, False, -1, -1, 0.0, None, False, rng_state=rng_state,
+             s_acc=ctx.s_acc,
+         )
+-        return dq, dk, dv, None, None
++        return dq, dk, dv, None, None, None
+ 
+ 
+ # Read once at import, so a compiled caller does not trace an environment lookup.
+@@ -1693,7 +1697,7 @@ def flash_attn_f16in_takes(q, k, v):
+     return q.shape[-1] == 128
+ 
+ 
+-def flash_attn_f16in_func(q, k, v, softmax_scale=None, s_acc=None):
++def flash_attn_f16in_func(q, k, v, softmax_scale=None, s_acc=None, out_dtype=None):
+     """Non-causal attention without dropout on (batch, seqlen, nheads, 128) q, k, v of any float
+     dtype: they are cast to fp16 here (fused into their producer under torch.compile), and the
+     fp16-accumulate forward and backward take those copies without casting again. Returns bf16;
+@@ -1705,9 +1709,19 @@ def flash_attn_f16in_func(q, k, v, softmax_scale=None, s_acc=None):
+ 
+     s_acc: this call's accumulation of S = QK^T, in its forward and its backward, in place of
+     FLASH_ATTN_FP16ACC_FWD's: 0 = fp32 ("pv"), 1 = fp16 ("all"); None = the environment's. A
+-    constant of the caller's graph under torch.compile."""
++    constant of the caller's graph under torch.compile.
++
++    out_dtype: torch.float16 has the kernel write O in fp16, for a caller whose body runs in fp16;
++    None or torch.bfloat16 = bf16. A call that flash_attn_f16in_takes refuses returns
++    flash_attn_func's O, cast to out_dtype when one is given. With a gradient, dO then arrives in
++    fp16, whose range is short for small gradients, and the backward casts it and O to bf16."""
++    if out_dtype not in (None, torch.bfloat16, torch.float16):
++        raise ValueError(f"out_dtype takes torch.bfloat16 or torch.float16, got {out_dtype}")
+     if softmax_scale is None:
+         softmax_scale = q.shape[-1] ** (-0.5)
+     if not flash_attn_f16in_takes(q, k, v):
+-        return flash_attn_func(q, k, v, softmax_scale=softmax_scale)
+-    return FlashAttnF16inFunc.apply(q, k, v, softmax_scale, -1 if s_acc is None else int(s_acc))
++        out = flash_attn_func(q, k, v, softmax_scale=softmax_scale)
++        return out if out_dtype is None else out.to(out_dtype)
++    return FlashAttnF16inFunc.apply(
++        q, k, v, softmax_scale, -1 if s_acc is None else int(s_acc), out_dtype == torch.float16
++    )

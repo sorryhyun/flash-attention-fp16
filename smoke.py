@@ -1,8 +1,8 @@
-"""Runs an unpacked wheel on an sm_120 card: head dims 64, 72 (the 96 kernel), 128 and 256 give
+"""Runs an unpacked wheel on an sm_120 card (the sm120 wheel) or an sm_86 / sm_89 one (sm80): head dims 64, 72 (the 96 kernel), 128 and 256 give
 finite gradients, 72 and 256 (causal, GQA, varlen) match SDPA, the fp16acc forward is on by default
 above 1024 keys, the fp16 dQ accumulator is the default and its two switches take, `s_acc` picks S's
 forward per call, the dO scale per 64-row block is the default, FLASH_ATTN_FP16ACC_FWD64=1 opens
-the fp16 forward at head dim 64, 160 raises.
+the fp16 forward at head dim 64, `out_dtype` picks O's dtype, 160 raises.
 
     python smoke.py <folder the wheel was unpacked to>
 """
@@ -20,7 +20,7 @@ import flash_attn_2_cuda  # noqa: E402
 from flash_attn import flash_attn_func, flash_attn_varlen_func  # noqa: E402
 
 assert Path(flash_attn_2_cuda.__file__).parent == root, flash_attn_2_cuda.__file__
-assert torch.cuda.get_device_capability(0)[0] == 12, "not an sm_120 card"
+assert torch.cuda.get_device_capability(0)[0] in (8, 12), "not an sm_8x or sm_120 card"
 
 
 def grads(heads, head_dim):
@@ -166,6 +166,40 @@ except RuntimeError as e:
 else:
     raise AssertionError("s_acc=2 ran")
 
+# out_dtype=torch.float16: O in fp16 from the same forward, eager and compiled, and through the
+# backward (which reads O and dO in bf16)
+def f16out(shape, compiled=False):
+    torch.manual_seed(0)
+    q, k, v = (torch.randn(shape, device="cuda", dtype=torch.float16) for _ in range(3))
+    fn = torch.compile(flash_attn_f16in_func) if compiled else flash_attn_f16in_func
+    ref = torch.nn.functional.scaled_dot_product_attention(
+        *(t.float().transpose(1, 2) for t in (q, k, v))
+    ).transpose(1, 2)
+    outs = [fn(q, k, v, s_acc=1, out_dtype=d) for d in (None, torch.bfloat16, torch.float16)]
+    assert [o.dtype for o in outs] == [torch.bfloat16, torch.bfloat16, torch.float16]
+    assert torch.equal(outs[0], outs[1])
+    return [((o.float() - ref).norm() / ref.norm()).item() for o in outs[1:]], outs[2]
+
+
+for compiled in (False, True):
+    (bf16_err, f16_err), o = f16out((1, 2048, 24, 128), compiled)
+    print(f"O in fp16{', compiled' if compiled else ''}: {f16_err:.5f} from fp32 SDPA, in bf16 {bf16_err:.5f}")
+    assert o.isfinite().all() and f16_err < bf16_err, "fp16 O is no closer than bf16 O"
+got = {}
+for d in (torch.bfloat16, torch.float16):
+    leaves = [t.float().requires_grad_() for t in (q, k, v)]
+    flash_attn_f16in_func(*leaves, s_acc=1, out_dtype=d).float().square().sum().backward()
+    got[d] = torch.cat([t.grad.flatten() for t in leaves])
+distance = ((got[torch.float16] - got[torch.bfloat16]).norm() / got[torch.bfloat16].norm()).item()
+print(f"gradient after fp16 O: {distance:.4f} from the one after bf16 O")
+assert distance < 0.01
+try:
+    flash_attn_f16in_func(q, k, v, out_dtype=torch.float32)
+except ValueError as e:
+    print(f"out_dtype=torch.float32 raises: {e}")
+else:
+    raise AssertionError("out_dtype=torch.float32 ran")
+
 # dO is divided by its max over each 64-row block by default (FLASH_ATTN_FP16ACC_DOTILE=0: one max
 # a head): with one dO row at 1000x the others, the other rows' dQ is closer to fp32 SDPA's
 torch.manual_seed(0)
@@ -220,6 +254,36 @@ for env in ({}, {"FWD": "all"}, {"FWD": "all", "FWD64_S": "halves"}):
     print(f"head dim 64 forward, FWD64=1 {env or 'pv'}: {err:.4f} from fp32 SDPA (stock {stock64_err:.4f})")
     assert err < 2 * stock64_err
 fwd64()
+
+# head dim 64 with O in fp16: flash_attn_f16in_func reads the variable at import, so the op itself
+# is called; without the variable the call is refused, and fp16 O without fp16_out is the stock path
+torch.manual_seed(0)
+q, k, v = (torch.randn(2, 2088, 12, 64, device="cuda", dtype=torch.float16) for _ in range(3))
+ref = torch.nn.functional.scaled_dot_product_attention(
+    *(t.float().transpose(1, 2) for t in (q, k, v))
+).transpose(1, 2)
+
+
+def op64(dtype, **kw):
+    out = torch.empty_like(q, dtype=dtype)
+    torch.ops.flash_attn_2.fwd(
+        q, k, v, out, None, 0.0, 64**-0.5, False, -1, -1, 0.0, False, None, **kw
+    )
+    return ((out.float() - ref).norm() / ref.norm()).item()
+
+
+try:
+    op64(torch.float16, s_acc=1, fp16_out=True)
+except RuntimeError as e:
+    print(f"head dim 64, fp16_out without FWD64 raises: {str(e).splitlines()[0][:120]}")
+else:
+    raise AssertionError("fp16_out at head dim 64 ran without FLASH_ATTN_FP16ACC_FWD64")
+os.environ["FLASH_ATTN_FP16ACC_FWD64"] = "1"
+for s_acc in (0, 1):
+    err = {d: op64(d, s_acc=s_acc, fp16_out=d == torch.float16) for d in (torch.bfloat16, torch.float16)}
+    print(f"head dim 64, s_acc={s_acc}: O in fp16 {err[torch.float16]:.5f}, in bf16 {err[torch.bfloat16]:.5f}")
+    assert err[torch.float16] < err[torch.bfloat16]
+os.environ.pop("FLASH_ATTN_FP16ACC_FWD64")
 
 try:
     grads(16, 160)

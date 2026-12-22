@@ -7,6 +7,9 @@
 python smoke.py <folder the wheel was unpacked to>
 ```
 
+`ARCH=120` (the default) builds for RTX 50-series cards, `ARCH=80` the sm_80 code that RTX 30 and
+40-series cards (sm_86, sm_89) run. `OUT=<folder>` copies the wheel there.
+
 `build.sh` downloads the FlashAttention 2.8.3 sdist and applies, in order:
 
 | patch | |
@@ -26,16 +29,38 @@ python smoke.py <folder the wheel was unpacked to>
 | `dotile.patch` | dO divided by its max over each 64-row block of queries, taken inside the pre-kernel, in place of one max per (batch, head) from a kernel of its own; the default on the fp16 `dq_accum`, `FLASH_ATTN_FP16ACC_DOTILE=0` for the scale per head |
 | `loads_early.patch` | on the kernels with the dO scale per 64 rows, the next m block's LSE, dP sum and dO scale loaded right after the barrier before sdO is reused, ahead of dQ, in place of after dQ's reductions |
 | `hdim64_fwd.patch` | the fp16 forward at head dim 64 behind `FLASH_ATTN_FP16ACC_FWD64=1`, on the 128×64 tile: PV in fp16, and S in one fp16 accumulator over the 64 head dims under `all` / `s_acc=1` (`FLASH_ATTN_FP16ACC_FWD64_S=halves`: two of 32); `flash_attn_f16in_takes` at head dim 64 on calls without a gradient. Forward only |
+| `f16out.patch` | `flash_attn_f16in_func(..., out_dtype=torch.float16)`: O written in fp16 by a second instantiation of the fp16 forward kernels, at head dims 64 and 128; a trailing `bool fp16_out=False` on the `fwd` schema |
+| `windows.patch` | on Windows only: see below |
 
-The wheel's local version is `sm120.<yymmdd>` (`LOCAL_VERSION`), and the release tag is that date.
+The wheel's local version is `sm<ARCH>.<yymmdd>` (`VERSION` is the date, `LOCAL_VERSION` the whole
+string), and the release tag is that date.
 
-Each `cicc` takes about 5 GB: `MAX_JOBS=6` on a 64 GB box.
+Each `cicc` takes up to 6 GB: `MAX_JOBS=6` on a 64 GB box.
+
+## The four wheels on GitHub's runners
+
+`.github/workflows/wheels.yml` builds {Linux, Windows} × {sm80, sm120} with `build.sh`, one job a
+wheel, and keeps each as an artifact of the run. It is started by hand:
+
+```bash
+gh workflow run wheels.yml
+gh run download <run id> -D wheels
+```
+
+- `ci/cuda.py` fetches the few parts of the CUDA toolkit the build uses (0.1 GB) from NVIDIA's
+  redistributable archives. The Linux wheel is built on Ubuntu 22.04, whose glibc is the oldest it
+  loads on.
+- The runners have no GPU. A job ends with `ci/check_wheel.py`: the wheel loads and its ops have
+  this build's arguments. `smoke.py` runs on a card, on the downloaded wheel, before
+  `gh release create`.
+- The compiler cache is saved after every run, so a run after a failed one compiles only what it
+  lacks.
 
 ## Windows
 
-The Windows wheel adds `patches/windows.patch` (host C++20, `_USE_MATH_DEFINES`, `/Zc:preprocessor`
-for CUDA 13.2's CCCL, an exported `PyInit`) and is built with MSVC 2022 and `DISTUTILS_USE_SDK=1`. Set `VSLANG=1033` on a
-non-English Windows and build from a console: torch decodes `cl`'s version banner with the OEM code
+On Windows `build.sh` runs in Git Bash and adds `patches/windows.patch` (host C++20, `_USE_MATH_DEFINES`, `/Zc:preprocessor`
+for CUDA 13.2's CCCL, an exported `PyInit`) and sets `DISTUTILS_USE_SDK=1` and `VSLANG=1033`; it needs MSVC 2022's environment (`vcvars64`).
+Build from a console: torch decodes `cl`'s version banner with the OEM code
 page, which fails on localized output or with no console attached.
 
 ## Working on a patch
@@ -46,7 +71,7 @@ A persistent tree whose first commit is the shipped build, so the new patch is i
 HERE=$PWD; W=/path/to/work; PY=/path/to/.venv/bin/python
 tar -xzf flash_attn-2.8.3.tar.gz -C $W && cd $W/flash_attn-2.8.3     # the sdist build.sh downloads
 for p in sm120 fp16acc hdim64 fwd_fp16acc stable_abi f16in hdim96 hdim256 dq16 dq16_shift \
-    qk_halves s_acc dotile loads_early hdim64_fwd; do
+    qk_halves s_acc dotile loads_early hdim64_fwd f16out; do
   patch -p1 -s < $HERE/patches/$p.patch; done
 git init -q . && git add -A && git commit -qm "shipped patches"
 # edit csrc/flash_attn/, then:

@@ -1,0 +1,199 @@
+diff --git a/csrc/flash_attn/flash_api.cpp b/csrc/flash_attn/flash_api.cpp
+index e7c6aa0..f3467a5 100644
+--- a/csrc/flash_attn/flash_api.cpp
++++ b/csrc/flash_attn/flash_api.cpp
+@@ -908,12 +908,15 @@ mha_bwd(const Tensor &dout,  // batch_size x seqlen_q x num_heads, x multiple_of
+                 "FlashAttention only support fp16 and bf16 data type");
+     STD_TORCH_CHECK(k.scalar_type() == q_dtype, "query and key must have the same dtype");
+     STD_TORCH_CHECK(v.scalar_type() == q_dtype, "query and value must have the same dtype");
+-    // fp16 q, k, v with bf16 out and dout: the caller's fp16 copies, taken by the fp16acc backward
+-    // without a cast. Gradients come back in out's dtype.
+-    const bool fp16_in = q_dtype == ScalarType::Half && out.scalar_type() == ScalarType::BFloat16;
++    // fp16 q, k, v with a bf16 dout: the caller's fp16 copies, taken by the fp16acc backward without a
++    // cast. out is the forward's O, in bf16 or (fp16_out) fp16; a small dO does not fit fp16, so dout
++    // stays bf16. Gradients come back in dout's dtype.
++    const bool fp16_in = q_dtype == ScalarType::Half && dout.scalar_type() == ScalarType::BFloat16;
++    const bool o16 = fp16_in && out.scalar_type() == ScalarType::Half;
+     const auto grad_dtype = fp16_in ? ScalarType::BFloat16 : q_dtype;
+-    STD_TORCH_CHECK(out.scalar_type() == q_dtype || fp16_in, "query and out must have the same dtype");
+-    STD_TORCH_CHECK(dout.scalar_type() == out.scalar_type(), "out and dout must have the same dtype");
++    STD_TORCH_CHECK(out.scalar_type() == q_dtype || (fp16_in && out.scalar_type() == ScalarType::BFloat16),
++                    "query and out must have the same dtype");
++    STD_TORCH_CHECK(dout.scalar_type() == out.scalar_type() || o16, "out and dout must have the same dtype");
+ 
+     CHECK_DEVICE(q); CHECK_DEVICE(k); CHECK_DEVICE(v);
+     CHECK_DEVICE(out); CHECK_DEVICE(dout); CHECK_DEVICE(softmax_lse);
+@@ -956,7 +959,7 @@ mha_bwd(const Tensor &dout,  // batch_size x seqlen_q x num_heads, x multiple_of
+     Tensor dq, dk, dv;
+     if (dq_.has_value()) {
+         dq = dq_.value();
+-        STD_TORCH_CHECK(dq.scalar_type() == grad_dtype, "dq must have the same dtype as out");
++        STD_TORCH_CHECK(dq.scalar_type() == grad_dtype, "dq must have the same dtype as dout");
+         CHECK_DEVICE(dq);
+         STD_TORCH_CHECK(dq.stride(-1) == 1, "dq must have contiguous last dimension");
+         CHECK_SHAPE(dq, batch_size, seqlen_q, num_heads, head_size);
+@@ -965,7 +968,7 @@ mha_bwd(const Tensor &dout,  // batch_size x seqlen_q x num_heads, x multiple_of
+     }
+     if (dk_.has_value()) {
+         dk = dk_.value();
+-        STD_TORCH_CHECK(dk.scalar_type() == grad_dtype, "dk must have the same dtype as out");
++        STD_TORCH_CHECK(dk.scalar_type() == grad_dtype, "dk must have the same dtype as dout");
+         CHECK_DEVICE(dk);
+         STD_TORCH_CHECK(dk.stride(-1) == 1, "dk must have contiguous last dimension");
+         CHECK_SHAPE(dk, batch_size, seqlen_k, num_heads_k, head_size);
+@@ -974,7 +977,7 @@ mha_bwd(const Tensor &dout,  // batch_size x seqlen_q x num_heads, x multiple_of
+     }
+     if (dv_.has_value()) {
+         dv = dv_.value();
+-        STD_TORCH_CHECK(dv.scalar_type() == grad_dtype, "dv must have the same dtype as out");
++        STD_TORCH_CHECK(dv.scalar_type() == grad_dtype, "dv must have the same dtype as dout");
+         CHECK_DEVICE(dv);
+         STD_TORCH_CHECK(dv.stride(-1) == 1, "dv must have contiguous last dimension");
+         CHECK_SHAPE(dv, batch_size, seqlen_k, num_heads_k, head_size);
+@@ -1017,7 +1020,7 @@ mha_bwd(const Tensor &dout,  // batch_size x seqlen_q x num_heads, x multiple_of
+         && window_size_left < 0 && window_size_right < 0 && softcap == 0.f && !deterministic
+         && !alibi_slopes_.has_value() && num_heads_k == num_heads;
+     STD_TORCH_CHECK(!fp16_in || fp16acc_shape,
+-                    "fp16 q, k, v with bf16 out is the fp16acc backward's input; this call cannot take it");
++                    "fp16 q, k, v with a bf16 dout is the fp16acc backward's input; this call cannot take it");
+     const bool fp16acc = fp16_in || (q_dtype == ScalarType::BFloat16 && fp16acc_shape
+         && !(fp16acc_env && fp16acc_env[0] == '0'));
+     Tensor do_scale;
+@@ -1093,6 +1096,7 @@ mha_bwd(const Tensor &dout,  // batch_size x seqlen_q x num_heads, x multiple_of
+     STD_TORCH_CHECK(params.fp16acc_dq_shift == 0 || params.fp16acc_dq_shift == -2,
+                     "FLASH_ATTN_FP16ACC_DQ_SHIFT takes 0 or -2");
+     params.do_in_ptr = fp16acc ? dout_bf16.data_ptr() : nullptr;
++    params.fp16acc_o16 = o16;
+ 
+     auto launch = fp16acc ? &run_mha_bwd_fp16acc : &run_mha_bwd;
+ 
+diff --git a/csrc/flash_attn/src/flash.h b/csrc/flash_attn/src/flash.h
+index 110c069..22df984 100644
+--- a/csrc/flash_attn/src/flash.h
++++ b/csrc/flash_attn/src/flash.h
+@@ -209,6 +209,9 @@ struct Flash_bwd_params : public Flash_fwd_params {
+ 
+     // fp16acc: the bf16 dO; do_ptr is the scaled fp16 copy the pre-kernel writes
+     const void *__restrict__ do_in_ptr;
++
++    // fp16acc: o_ptr holds fp16, else bf16
++    bool fp16acc_o16;
+ };
+ 
+ ////////////////////////////////////////////////////////////////////////////////////////////////////
+diff --git a/csrc/flash_attn/src/flash_bwd_launch_template.h b/csrc/flash_attn/src/flash_bwd_launch_template.h
+index d90de16..6451a71 100644
+--- a/csrc/flash_attn/src/flash_bwd_launch_template.h
++++ b/csrc/flash_attn/src/flash_bwd_launch_template.h
+@@ -49,9 +49,9 @@ DEFINE_FLASH_BACKWARD_KERNEL(flash_bwd_dq_dk_dv_loop_seqk_parallel_kernel, bool
+ }
+ 
+ 
+-template<bool Clear_dQaccum=true, typename Kernel_traits>
++template<bool Clear_dQaccum=true, typename Kernel_traits, typename ElementO=cutlass::bfloat16_t>
+ __global__ void flash_bwd_dot_do_o_kernel(const Flash_bwd_params params) {
+-    FLASH_NAMESPACE::compute_dot_do_o<Clear_dQaccum, Kernel_traits>(params);
++    FLASH_NAMESPACE::compute_dot_do_o<Clear_dQaccum, Kernel_traits, ElementO>(params);
+ }
+ 
+ template<typename Kernel_traits>
+@@ -139,7 +139,11 @@ void run_flash_bwd_fp16acc(Flash_bwd_params &params, cudaStream_t stream) {
+     dim3 grid_m(num_m_block, params.b, params.h);
+     dim3 grid_n(num_n_block, params.b, params.h);
+ 
+-    flash_bwd_dot_do_o_kernel<true, Kernel_traits><<<grid_m, Kernel_traits::kNThreads, 0, stream>>>(params);
++    if (params.fp16acc_o16) {
++        flash_bwd_dot_do_o_kernel<true, Kernel_traits, cutlass::half_t><<<grid_m, Kernel_traits::kNThreads, 0, stream>>>(params);
++    } else {
++        flash_bwd_dot_do_o_kernel<true, Kernel_traits><<<grid_m, Kernel_traits::kNThreads, 0, stream>>>(params);
++    }
+     C10_CUDA_KERNEL_LAUNCH_CHECK();
+ 
+     const bool is_even_MN = params.seqlen_q % Kernel_traits::kBlockM == 0 && params.seqlen_k % Kernel_traits::kBlockN == 0;
+diff --git a/csrc/flash_attn/src/flash_bwd_preprocess_kernel.h b/csrc/flash_attn/src/flash_bwd_preprocess_kernel.h
+index b0f8c6a..8fada1e 100644
+--- a/csrc/flash_attn/src/flash_bwd_preprocess_kernel.h
++++ b/csrc/flash_attn/src/flash_bwd_preprocess_kernel.h
+@@ -52,9 +52,10 @@ inline __device__ void dot_do_o(Tensor<Engine0, Layout0> const &do_, Tensor<Engi
+ 
+ ////////////////////////////////////////////////////////////////////////////////////////////////////
+ 
+-// dot_do_o for the fp16acc kernels: do_ and o hold bf16 bits on entry, do_ holds the scaled fp16
+-// values on return, and dP_sum is in the scaled units.
+-template <int THREADS_PER_ROW, typename Engine0, typename Layout0, typename Engine1, typename Layout1>
++// dot_do_o for the fp16acc kernels: do_ holds bf16 bits on entry and the scaled fp16 values on
++// return, o holds ElementO's bits (bf16, or fp16 after a forward with fp16 O), and dP_sum is in the
++// scaled units.
++template <int THREADS_PER_ROW, typename ElementO, typename Engine0, typename Layout0, typename Engine1, typename Layout1>
+ inline __device__ void dot_do_o_fp16acc(Tensor<Engine0, Layout0> &do_, Tensor<Engine0, Layout0> const &o,
+                                         Tensor<Engine1, Layout1> &dP_sum, const int gdP_col_stride, const float do_scale) {
+     static_assert(Layout0::rank == 3, "Only support 3D Tensor");
+@@ -63,9 +64,9 @@ inline __device__ void dot_do_o_fp16acc(Tensor<Engine0, Layout0> &do_, Tensor<En
+                                                              make_layout(get<0>(do_.layout()),
+                                                                          get<2>(do_.layout()))));
+     Tensor do_bf16 = make_tensor(make_rmem_ptr<cutlass::bfloat16_t>(do_.data()), do_reshaped.layout());
+-    Tensor o_bf16 = make_tensor(make_rmem_ptr<cutlass::bfloat16_t>(o.data()), do_reshaped.layout());
++    Tensor o_out = make_tensor(make_rmem_ptr<ElementO>(o.data()), do_reshaped.layout());
+     Tensor do_fp32 = FLASH_NAMESPACE::convert_type<float>(do_bf16);
+-    Tensor o_fp32 = FLASH_NAMESPACE::convert_type<float>(o_bf16);
++    Tensor o_fp32 = FLASH_NAMESPACE::convert_type<float>(o_out);
+     const float inv = 1.f / do_scale;
+     #pragma unroll
+     for (int mi = 0; mi < size<0>(do_reshaped); ++mi) {
+@@ -90,7 +91,8 @@ inline __device__ void dot_do_o_fp16acc(Tensor<Engine0, Layout0> &do_, Tensor<En
+ 
+ // Just compute dot(do, o) and write the result (softmax_d) to global memory as a separate kernel.
+ // This is used in the case where we want to parallelize the backward across seqlen_k.
+-template<bool Clear_dQaccum=true, typename Kernel_traits, typename Params>
++// ElementO is O's type on the fp16acc kernels; the others read it as Element.
++template<bool Clear_dQaccum=true, typename Kernel_traits, typename ElementO=cutlass::bfloat16_t, typename Params>
+ inline __device__ void compute_dot_do_o(const Params &params) {
+     using Element = typename Kernel_traits::Element;
+     using ElementAccum = typename Kernel_traits::ElementAccum;
+@@ -192,7 +194,7 @@ inline __device__ void compute_dot_do_o(const Params &params) {
+         } else {
+             do_scale = params.do_scale_ptr[bidb * params.h + bidh];
+         }
+-        dot_do_o_fp16acc<Kernel_traits::kGmemThreadsPerRow>(tdOrdO, tdOrO, dP_sum,
++        dot_do_o_fp16acc<Kernel_traits::kGmemThreadsPerRow, ElementO>(tdOrdO, tdOrO, dP_sum,
+                                                             Kernel_traits::kNThreads / (Kernel_traits::kGmemThreadsPerRow),
+                                                             do_scale);
+         Tensor gdOout = make_tensor(make_gmem_ptr(reinterpret_cast<Element *>(params.do_ptr) + row_offset_do),
+diff --git a/flash_attn/flash_attn_interface.py b/flash_attn/flash_attn_interface.py
+index e6f99ef..f62bccc 100644
+--- a/flash_attn/flash_attn_interface.py
++++ b/flash_attn/flash_attn_interface.py
+@@ -1645,6 +1645,11 @@ else:
+     _wrapped_flash_attn_forward_f16in = _flash_attn_forward_f16in
+ 
+ 
++# For a caller with its own autograd Function: _flash_attn_backward takes fp16 q, k, v and an fp16 out
++# with a bf16 dout (builds without this name want out in bf16).
++BACKWARD_TAKES_FP16_OUT = True
++
++
+ class FlashAttnF16inFunc(torch.autograd.Function):
+     @staticmethod
+     def forward(ctx, q, k, v, softmax_scale, s_acc, fp16_out):
+@@ -1661,9 +1666,9 @@ class FlashAttnF16inFunc(torch.autograd.Function):
+     @staticmethod
+     def backward(ctx, dout):
+         q16, k16, v16, out, softmax_lse, rng_state = ctx.saved_tensors
+-        # The backward kernel reads O and dO in bf16: a cast only after a forward with fp16 O.
+-        out, dout = out.to(torch.bfloat16), dout.to(torch.bfloat16)
+-        dq, dk, dv = (torch.empty_like(x, dtype=out.dtype) for x in (q16, k16, v16))
++        # The backward kernel reads O in the dtype the forward wrote and dO in bf16, and writes bf16.
++        dout = dout.to(torch.bfloat16)
++        dq, dk, dv = (torch.empty_like(x, dtype=torch.bfloat16) for x in (q16, k16, v16))
+         _wrapped_flash_attn_backward(
+             dout, q16, k16, v16, out, softmax_lse, dq, dk, dv,
+             0.0, ctx.softmax_scale, False, -1, -1, 0.0, None, False, rng_state=rng_state,
+@@ -1714,7 +1719,7 @@ def flash_attn_f16in_func(q, k, v, softmax_scale=None, s_acc=None, out_dtype=Non
+     out_dtype: torch.float16 has the kernel write O in fp16, for a caller whose body runs in fp16;
+     None or torch.bfloat16 = bf16. A call that flash_attn_f16in_takes refuses returns
+     flash_attn_func's O, cast to out_dtype when one is given. With a gradient, dO then arrives in
+-    fp16, whose range is short for small gradients, and the backward casts it and O to bf16."""
++    fp16, whose range is short for small gradients; the backward reads O in fp16 and casts dO to bf16."""
+     if out_dtype not in (None, torch.bfloat16, torch.float16):
+         raise ValueError(f"out_dtype takes torch.bfloat16 or torch.float16, got {out_dtype}")
+     if softmax_scale is None:

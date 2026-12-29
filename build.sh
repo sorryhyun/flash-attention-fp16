@@ -6,12 +6,12 @@
 set -euo pipefail
 PY=${1:?python}
 ARCH=${ARCH:-120}
-VERSION=${VERSION:-261222}
+VERSION=${VERSION:-261229}
 HERE=$(cd "$(dirname "$0")" && pwd)
 WORK=${WORK:-$(mktemp -d)}
 mkdir -p "$WORK"
 PATCHES=(sm120 fp16acc hdim64 fwd_fp16acc stable_abi f16in hdim96 hdim256 dq16 dq16_shift
-  qk_halves s_acc dotile loads_early hdim64_fwd f16out)
+  qk_halves s_acc dotile loads_early hdim64_fwd f16out o16bwd)
 if [[ $("$PY" -c "import sys; print(sys.platform)") == win32* ]]; then
   PATCHES+=(windows)
   export DISTUTILS_USE_SDK=1 VSLANG=1033

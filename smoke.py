@@ -2,7 +2,8 @@
 finite gradients, 72 and 256 (causal, GQA, varlen) match SDPA, the fp16acc forward is on by default
 above 1024 keys, the fp16 dQ accumulator is the default and its two switches take, `s_acc` picks S's
 forward per call, the dO scale per 64-row block is the default, FLASH_ATTN_FP16ACC_FWD64=1 opens
-the fp16 forward at head dim 64, `out_dtype` picks O's dtype, 160 raises.
+the fp16 forward at head dim 64, `out_dtype` picks O's dtype, the backward takes an fp16 O beside a
+bf16 dO, 160 raises.
 
     python smoke.py <folder the wheel was unpacked to>
 """
@@ -167,7 +168,7 @@ else:
     raise AssertionError("s_acc=2 ran")
 
 # out_dtype=torch.float16: O in fp16 from the same forward, eager and compiled, and through the
-# backward (which reads O and dO in bf16)
+# backward (which reads O in fp16 and dO in bf16)
 def f16out(shape, compiled=False):
     torch.manual_seed(0)
     q, k, v = (torch.randn(shape, device="cuda", dtype=torch.float16) for _ in range(3))
@@ -199,6 +200,43 @@ except ValueError as e:
     print(f"out_dtype=torch.float32 raises: {e}")
 else:
     raise AssertionError("out_dtype=torch.float32 ran")
+
+# The backward reads an fp16 O as it is, beside a bf16 dO. An offset common to every key leaves O as it
+# is and puts O's rounding into dQ, so there fp16 O brings dQ closer to fp32 SDPA's than bf16 O
+import flash_attn.flash_attn_interface as fi  # noqa: E402
+
+assert fi.BACKWARD_TAKES_FP16_OUT
+torch.manual_seed(0)
+q, k, v = (torch.randn(1, 2048, 24, 128, device="cuda", dtype=torch.float16) for _ in range(3))
+k = k + 4
+do = (torch.randn_like(q, dtype=torch.float32) * 1e-7).to(torch.bfloat16)
+q2, k2, v2 = (t.float().transpose(1, 2).requires_grad_() for t in (q, k, v))
+ref = torch.nn.functional.scaled_dot_product_attention(q2, k2, v2)
+ref = torch.autograd.grad(ref, (q2, k2, v2), do.float().transpose(1, 2))
+o16, lse, rng = fi._flash_attn_forward_f16in(q, k, v, 128**-0.5, 0, True)
+assert o16.dtype == torch.float16
+
+
+def bwd_after(out, dout=do):
+    g = [torch.empty_like(t, dtype=torch.bfloat16) for t in (q, k, v)]
+    fi._flash_attn_backward(
+        dout, q, k, v, out, lse, *g, 0.0, 128**-0.5, False, -1, -1, 0.0, None, False,
+        rng_state=rng, s_acc=0,
+    )
+    assert all(t.isfinite().all() for t in g), "non-finite gradient"
+    return [((a.float() - b.transpose(1, 2)).norm() / b.norm()).item() for a, b in zip(g, ref)], g[2]
+
+
+(e16, dv16), (ebf, dvbf) = bwd_after(o16), bwd_after(o16.to(torch.bfloat16))
+print(f"keys with a common offset: dQ {e16[0]:.4f} from fp32 SDPA after fp16 O, {ebf[0]:.4f} after bf16 O")
+assert e16[0] < 0.6 * ebf[0], "the backward did not read O in fp16"
+assert torch.equal(dv16, dvbf), "dV does not read O"
+try:
+    bwd_after(o16.to(torch.bfloat16), do.to(torch.float16))
+except RuntimeError:
+    print("bf16 O with an fp16 dO raises")
+else:
+    raise AssertionError("bf16 O with an fp16 dO ran")
 
 # dO is divided by its max over each 64-row block by default (FLASH_ATTN_FP16ACC_DOTILE=0: one max
 # a head): with one dO row at 1000x the others, the other rows' dQ is closer to fp32 SDPA's

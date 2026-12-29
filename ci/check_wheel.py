@@ -10,12 +10,13 @@ import sys
 
 import torch
 import flash_attn_2_cuda
-from flash_attn import flash_attn_f16in_func
+from flash_attn import flash_attn_f16in_func, flash_attn_interface
 
 schema = str(torch.ops.flash_attn_2.fwd.default._schema)
 print(schema)
 assert "int s_acc=-1, bool fp16_out=False" in schema, "fwd lacks this build's arguments"
 assert "out_dtype" in inspect.signature(flash_attn_f16in_func).parameters
+assert flash_attn_interface.BACKWARD_TAKES_FP16_OUT
 print(flash_attn_2_cuda.__file__)
 if sys.platform == "win32":
     out = subprocess.run(

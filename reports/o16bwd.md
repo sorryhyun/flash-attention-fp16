@@ -11,6 +11,9 @@ development build: the `261222` patches with `flash_api.o` and the fp16 backward
 
 - The pre-kernel forms `dpsum_i = dO_i · O_i` from the O the forward saved, and the main kernel uses
   `dP_ij - dpsum_i`. O's rounding stays in dQ and dK; dV does not read O.
+- That is the term upstream's
+  [Dao-AILab/flash-attention#3296](https://github.com/Dao-AILab/flash-attention/issues/3296) reports:
+  one offset added to every key leaves O as it is and changes dQ. The issue was open on 2026-12-29.
 - Since `261222` the forward can write O in fp16, but the backward took O in dO's dtype, so callers cast
   it to bf16 first. Now `bwd` on fp16 Q, K, V takes a bf16 `dout` with an `out` in bf16 or fp16, told
   apart by dtype. dO stays bf16, since a small one does not fit fp16, and dQ, dK and dV come back in bf16.

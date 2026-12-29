@@ -66,7 +66,26 @@ alternated repeats of 20 calls. The kernels are µs from the torch profiler.
 | 4,104 on 512 keys, 16 heads | 0.434 [0.432 – 0.436] | 0.405 [0.403 – 0.407] | 64 → 86 | 301 → 299 |
 | 4,600 tokens, 24 heads | 4.643 [4.618 – 4.653] | 4.586 [4.578 – 4.600] | 129 → 152 | 4405 → 4404 |
 
-No training step was timed and no LoRA was trained on it.
+### Training memory and step time
+
+anima_lora's LoRA trainers with fp16 blocks under `torch.compile`, 12 steps a run, one run each. The
+first two MOSS-Image rows are one development build, with and without the cast of O to bf16 in the
+backward of anima_lora's autograd Function; the third is the `261222` wheel, which needs the cast.
+
+| run | peak GB | s/step |
+|---|---|---|
+| MOSS-Image, fp16 O kept | 12.79 | 0.91 |
+| MOSS-Image, cast put back | 13.9 | 0.91 |
+| MOSS-Image, `261222` | 13.93 | 0.90 |
+| Anima, fp16 O kept | 14.1 | 1.03 |
+| Anima, `261222` | 15.1 | 1.05 |
+
+- The three MOSS-Image runs saw the same samples in the same order; loss per step is within 2e-4. The two
+  Anima runs did not see the same images.
+- What one compiled MOSS-Image block saves for the backward at 4,253 tokens: 235.4 MB with the fp16 O
+  kept, 261.6 MB with the cast. The list with the cast has a bf16 `[1, 4253, 24, 128]` (26.1 MB) beside
+  the same O in fp16. Every block printed (0, 6, 20, 30, 41 of 42) shows it.
+- The LoRAs saved from the runs with the fp16 O kept hold no non-finite value. None was rendered.
 
 ## Interpretation
 
@@ -75,4 +94,7 @@ No training step was timed and no LoRA was trained on it.
 - The cross-attention calls and Anima's block 0 do not move: dQ there is already at its own rounding.
 - The pre-kernel is likely longer because O comes from DRAM, where the cast had just left its copy in the
   L2; it was not profiled. The cast it replaces cost more.
+- Under `torch.compile` the cast in the backward was moved into the forward, so each block kept O twice.
+  26.1 MB over 42 blocks is 1.10 GB, the difference in the peak. The 1 GB on Anima is likely the same
+  thing; its saved tensors were not listed.
 - No effect on a trained LoRA is expected at this size.
